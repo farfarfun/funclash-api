@@ -4,8 +4,47 @@ use std::io::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
 
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub(super) struct Settings {
+    airport_url: String,
+    pub auto_update: bool,
+    pub interval_minutes: u32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            airport_url: String::new(),
+            auto_update: true,
+            interval_minutes: 1440,
+        }
+    }
+}
+
+impl Settings {
+    pub fn validate(&self, source: &str) -> Result<()> {
+        ensure!(self.interval_minutes > 0, "invalid interval");
+        if !self.airport_url.is_empty() {
+            let site = Url::parse(&self.airport_url)?;
+            ensure!(
+                self.airport_url.len() <= 2048
+                    && matches!(site.scheme(), "https" | "http")
+                    && site.has_host()
+                    && site.username().is_empty()
+                    && site.password().is_none()
+                    && site != Url::parse(source)?,
+                "invalid website"
+            );
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Profile {
+    #[serde(default)]
+    pub settings: Settings,
     pub id: String,
     pub label: String,
     pub url: String,
@@ -25,7 +64,7 @@ pub(super) fn now() -> u64 {
 
 impl Profile {
     pub fn summary(&self) -> Value {
-        json!({"id": self.id, "label":self.label, "updated":self.updated, "quota":self.quota, "picks": self.picks})
+        json!({"id": self.id, "settings":self.settings, "label":self.label, "updated":self.updated, "quota":self.quota, "picks": self.picks})
     }
 
     fn config(&self, mode: &str, port: u16) -> Value {
@@ -97,16 +136,26 @@ impl Profile {
                     Some(quota)
                 });
             let nodes = tokio::task::spawn_blocking(move || -> Result<Value> {
-                let nodes = Engine::subscription(std::str::from_utf8(response.body())?)?;
+                let mut nodes = Engine::subscription(std::str::from_utf8(response.body())?)?;
                 ensure!(
                     !nodes.is_empty() && nodes.len() <= 10000,
                     "invalid node count"
                 );
+                for node in &mut nodes {
+                    if matches!(
+                        node.get("type").and_then(Value::as_str),
+                        Some("hysteria" | "hysteria2")
+                    ) && let Some(ports) = node.remove("mport").filter(|v| !v.is_null())
+                    {
+                        node.entry("ports").or_insert(ports);
+                    }
+                }
                 Ok(json!(nodes))
             })
             .await??;
             return Ok(Self {
                 id: String::new(),
+                settings: Settings::default(),
                 label: if label.is_empty() {
                     host
                 } else {

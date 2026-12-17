@@ -22,6 +22,8 @@ pub(super) struct WebDav {
 
 #[derive(Serialize, Deserialize)]
 struct Subscription {
+    #[serde(default)]
+    settings: profiles::Settings,
     label: String,
     url: String,
 }
@@ -127,6 +129,7 @@ impl WebDav {
             subscriptions: profiles
                 .iter()
                 .map(|p| Subscription {
+                    settings: p.settings.clone(),
                     url: p.url.clone(),
                     label: p.label.clone(),
                 })
@@ -256,7 +259,9 @@ impl Service {
                 continue;
             }
             ensure!(known.len() <= MAX_PROFILES, "too many subscriptions");
-            let profile = Profile::download(&self.client, &source.url, &source.label).await?;
+            source.settings.validate(&source.url)?;
+            let mut profile = Profile::download(&self.client, &source.url, &source.label).await?;
+            profile.settings = source.settings;
             size += serde_json::to_vec(&profile)?.len();
             ensure!(size <= 32 << 20, "subscriptions too large");
             added.push(profile);

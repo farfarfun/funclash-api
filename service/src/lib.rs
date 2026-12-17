@@ -165,6 +165,57 @@ impl Service {
             _ => {}
         }
 
+        if method == "panel.editSubscription" {
+            let id = string(&args["id"])?;
+            let label = string(&args["label"])?.trim();
+            ensure!(!label.is_empty() && label.len() <= 256, "invalid label");
+            let settings: profiles::Settings = serde_json::from_value(args["settings"].clone())?;
+            let old = self.state.lock().await.data.get(id)?.clone();
+            let source = args["url"]
+                .as_str()
+                .filter(|url| !url.is_empty())
+                .unwrap_or(&old.url);
+            settings.validate(source)?;
+            let replacement = if source != old.url {
+                Some(
+                    timeout(
+                        Duration::from_secs(30),
+                        Profile::download(&self.client, source, label),
+                    )
+                    .await??,
+                )
+            } else {
+                None
+            };
+            let mut state = self.state.lock().await;
+            let mut next = state.data.clone();
+            ensure!(
+                !next.profiles.iter().any(|p| p.id != id && p.url == source),
+                "duplicate subscription"
+            );
+            let reload = replacement.is_some() && next.active.as_deref() == Some(id);
+            let current = next
+                .profiles
+                .iter_mut()
+                .find(|p| p.id == id)
+                .context("unknown profile")?;
+            ensure!(
+                current.updated == old.updated
+                    && current.settings == old.settings
+                    && current.label == old.label,
+                "stale edit"
+            );
+            if let Some(mut profile) = replacement {
+                profile.id = current.id.clone();
+                profile.picks = current.picks.clone();
+                *current = profile;
+            }
+            current.label = label.into();
+            current.settings = settings;
+            self.commit(&mut state, next, reload, None).await?;
+            return Ok(json!(true));
+        }
+
         let download = match method {
             "panel.importSubscription" => Some((
                 string(&args["url"])?.to_owned(),
@@ -197,6 +248,8 @@ impl Service {
                     .find(|p| p.id == args.as_str().unwrap_or_default())
                     .context("unknown profile")?;
                 ensure!(previous.updated == revision, "stale update");
+                profile.settings = previous.settings.clone();
+                profile.label = previous.label.clone();
                 profile.id = previous.id.clone();
                 profile.picks = previous.picks.clone();
                 *previous = profile;
@@ -338,7 +391,11 @@ impl Service {
                 .data
                 .profiles
                 .iter()
-                .filter(|p| now().saturating_sub(p.updated) >= 24 * 3600 * 1000)
+                .filter(|p| {
+                    p.settings.auto_update
+                        && now().saturating_sub(p.updated)
+                            >= u64::from(p.settings.interval_minutes) * 60000
+                })
                 .map(|p| p.id.clone())
                 .collect();
             for id in due {
@@ -350,7 +407,7 @@ impl Service {
                     eprintln!("Could not refresh subscription {id}. Keeping the previous nodes.");
                 }
             }
-            tokio::time::sleep(Duration::from_secs(900)).await;
+            tokio::time::sleep(Duration::from_secs(60)).await;
         }
     }
 }

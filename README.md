@@ -14,6 +14,10 @@ Keep the service directory private and outside the web directory. Use TLS off lo
 
 Each link grants control of the service, including subscriptions and backups. Give a different link to each trusted controller. Only SHA-256 digests of controller tokens are stored. Already accepted operations may finish after revocation. The server rejects future calls from that device. Desktop sharing returns the address and fingerprint over the private pipe. The desktop injects the controller token into the URL fragment only after pairing.
 
+## Subscription settings
+
+`panel.editSubscription` takes an `id`, a non-empty `label`, an optional replacement `url` and `settings` with `airportUrl` (public HTTP/S website), `autoUpdate` (boolean) and `intervalMinutes` (positive integer, default 1440). Omit the URL to keep the subscription credential private. Profile summaries include the settings. A failed replacement preserves the saved subscription.
+
 ## Shared subscriptions over WebDAV
 
 The service advertises `webDav` in the welcome and subsequent service snapshots. It contains `configured` and, when configured, `auto`, `lastSync` (last successful pull in Unix milliseconds or null) and `failed` (last pull failed). Unchanged checks update the timestamp in memory. Credentials and subscription URLs stay out of snapshots.
@@ -25,7 +29,7 @@ The service advertises `webDav` in the welcome and subsequent service snapshots.
 | `panel.backupSubscriptions` | null | count uploaded |
 | `panel.restoreSubscriptions` | null | count added |
 
-Use a trusted HTTPS directory with Basic or Digest authentication. HTTP is accepted only on loopback. The service does not follow WebDAV redirects. Use a separate backup passphrase of at least 12 characters on each host sharing the directory. An explicit upload replaces `FunClash/subscriptions-v2.enc`. The encrypted JSON manifest has version 2 and a list of subscription labels and URLs. Each file uses ChaCha20-Poly1305 with a random 12-byte nonce and a key derived with PBKDF2-HMAC-SHA256, 600,000 iterations and a random 16-byte salt. The nonce and salt follow the authenticated ciphertext. Empty uploads are rejected. Do not lose the passphrase.
+Use a trusted HTTPS directory with Basic or Digest authentication. HTTP is accepted only on loopback. The service does not follow WebDAV redirects. Use a separate backup passphrase of at least 12 characters on each host sharing the directory. An explicit upload replaces `FunClash/subscriptions-v2.enc`. The encrypted JSON manifest has version 2 and a list of subscription labels, URLs and settings. Each file uses ChaCha20-Poly1305 with a random 12-byte nonce and a key derived with PBKDF2-HMAC-SHA256, 600,000 iterations and a random 16-byte salt. The nonce and salt follow the authenticated ciphertext. Empty uploads are rejected. Do not lose the passphrase.
 
 The service stores profiles and WebDAV credentials in the encrypted `profiles.enc` file. Keep a private backup of the server key separate from the service data.
 
