@@ -13,6 +13,10 @@ use tokio::sync::{Mutex, broadcast, mpsc};
 use tokio::{sync::watch, time::timeout};
 
 mod profiles;
+mod webdav;
+
+const MAX_PROFILES: usize = 128;
+
 fn string(value: &Value) -> Result<&str> {
     value.as_str().context("invalid_arguments")
 }
@@ -23,6 +27,8 @@ pub struct Service {
     core: Core,
     client: Engine,
     data: Mutex<Profiles>,
+    dav_client: reqwest::Client,
+    dav_lock: Mutex<()>,
     updates: watch::Sender<Value>,
     traffic: broadcast::Sender<Value>,
 }
@@ -46,6 +52,13 @@ impl Service {
             core,
             client: Engine::from_yaml("rules: ['MATCH,DIRECT']")?,
             data: Mutex::new(data),
+            dav_client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .connect_timeout(Duration::from_secs(8))
+                .timeout(Duration::from_secs(20))
+                .build()?,
+            dav_lock: Mutex::new(()),
             updates: watch::channel(Value::Null).0,
             traffic: broadcast::channel(2).0,
         });
@@ -96,6 +109,10 @@ impl Service {
 
     pub async fn call(&self, method: &str, args: &Value) -> Result<Value> {
         match method {
+            "panel.setWebDav"
+            | "panel.setWebDavAuto"
+            | "panel.backupSubscriptions"
+            | "panel.restoreSubscriptions" => return self.webdav(method, args).await,
             "panel.getStartTime" => return Ok(self.updates.borrow()["startedAt"].clone()),
             "getProxies" => return self.core.call(method, args).await,
             _ => {}
@@ -136,16 +153,7 @@ impl Service {
                 profile.picks = previous.picks.clone();
                 *previous = profile;
             } else {
-                ensure!(
-                    next.profiles.len() < 128
-                        && !next
-                            .profiles
-                            .iter()
-                            .any(|p| p.url == url || p.id == profile.id),
-                    "duplicate subscription or limit reached"
-                );
-                next.active.get_or_insert(profile.id.clone());
-                next.profiles.push(profile);
+                next.insert(profile)?;
             }
             let reload = next.active != current.active
                 || args

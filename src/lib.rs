@@ -86,6 +86,7 @@ pub async fn serve(
         result=axum::serve(listener,app).into_future()=> result?,
         _=host.sample()=>{},
         _=host.refresh()=>{},
+        _=host.sync_subscriptions()=>{},
     }
     Ok(())
 }

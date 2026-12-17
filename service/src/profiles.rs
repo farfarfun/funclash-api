@@ -87,7 +87,7 @@ impl Profile {
             })
             .await??;
             return Ok(Self {
-                id: now().to_string(),
+                id: String::new(),
                 label: if label.is_empty() {
                     host
                 } else {
@@ -106,6 +106,7 @@ impl Profile {
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Profiles {
     pub profiles: Vec<Profile>,
+    pub webdav: Option<webdav::WebDav>,
     pub active: Option<String>,
     pub mode: String,
     pub running: bool,
@@ -120,6 +121,7 @@ impl Profiles {
         }
         Ok(Self {
             profiles: vec![],
+            webdav: None,
             active: None,
             mode: "rule".into(),
             running: false,
@@ -127,9 +129,30 @@ impl Profiles {
         })
     }
 
+    pub fn insert(&mut self, mut profile: Profile) -> Result<()> {
+        ensure!(
+            self.profiles.len() < MAX_PROFILES
+                && !self.profiles.iter().any(|p| p.url == profile.url),
+            "duplicate subscription or limit reached"
+        );
+        let mut id = profile.updated;
+        profile.id = id.to_string();
+        while self.profiles.iter().any(|p| p.id == profile.id) {
+            id += 1;
+            profile.id = id.to_string();
+        }
+        self.active.get_or_insert(profile.id.clone());
+        self.profiles.push(profile);
+        Ok(())
+    }
+
     pub fn snapshot(&self) -> Value {
         let profiles: Vec<_> = self.profiles.iter().map(Profile::summary).collect();
-        json!({"profiles":profiles, "active":self.active, "mode":self.mode, "startedAt":self.started})
+        let webdav = self
+            .webdav
+            .as_ref()
+            .map_or_else(|| json!({"configured":false}), webdav::WebDav::summary);
+        json!({"webDav":webdav, "profiles":profiles, "active":self.active, "mode":self.mode, "startedAt":self.started})
     }
 
     pub fn get(&self, id: &str) -> Result<&Profile> {
