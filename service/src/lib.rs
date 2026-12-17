@@ -14,6 +14,7 @@ use tokio::{
 };
 
 mod profiles;
+mod vault;
 mod webdav;
 
 const MAX_PROFILES: usize = 128;
@@ -71,6 +72,7 @@ pub struct Service {
     root: PathBuf,
     port: u16,
     client: Engine,
+    key: vault::Key,
     state: Mutex<State>,
     dav_client: reqwest::Client,
     dav_lock: Mutex<()>,
@@ -90,9 +92,10 @@ impl Service {
     pub async fn open(
         root: PathBuf,
         port: u16,
+        key: vault::Key,
         #[cfg(target_os = "android")] tunnel: Option<OpenTunnel>,
     ) -> Result<Arc<Self>> {
-        let data = Profiles::load(&root.join("profiles.json"))?;
+        let data = Profiles::load(&root, key).await?;
         let engine = data.engine(port).await?;
         let mut state = State {
             #[cfg(target_os = "android")]
@@ -116,6 +119,7 @@ impl Service {
         Ok(Arc::new(Self {
             root,
             port,
+            key,
             client: Engine::from_yaml("rules: ['MATCH,DIRECT']")?,
             state: Mutex::new(state),
             dav_client: reqwest::Client::builder()
@@ -250,7 +254,7 @@ impl Service {
         if toggle {
             next.started = next.running.then(now);
         }
-        let staged = next.stage(self.root.clone()).await?;
+        let staged = next.stage(self.root.clone(), self.key).await?;
         let previous = state.engine.clone();
         if reload || toggle {
             let engine = if reload {
@@ -266,7 +270,7 @@ impl Service {
                 .context("missing active profile")?
                 .select(group, proxy)?;
         }
-        if let Err(error) = staged.persist(self.root.join("profiles.json")) {
+        if let Err(error) = staged.persist(self.root.join("profiles.enc")) {
             if reload || toggle {
                 state.activate(previous, state.data.running).await?;
             } else if selection.is_some() {

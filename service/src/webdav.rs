@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use url::Url;
 
-const FILE: &str = "subscriptions-v1.json";
+const FILE: &str = "subscriptions-v2.enc";
 const MAX_MANIFEST: usize = 2 << 20;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -13,6 +13,8 @@ pub(super) struct WebDav {
     uri: String,
     user: String,
     password: String,
+    #[serde(default)]
+    passphrase: String,
     auto: bool,
     last_sync: Option<u64>,
     failed: bool,
@@ -62,7 +64,13 @@ impl WebDav {
             !user.is_empty() && !user.contains(':') && !password.is_empty(),
             "invalid WebDAV credentials"
         );
+        let phrase = string(&args["passphrase"])?;
+        ensure!(
+            phrase.trim().chars().count() >= 12 && phrase.len() <= 1024 && phrase != password,
+            "invalid backup passphrase"
+        );
         Ok(Self {
+            passphrase: phrase.to_owned(),
             uri: root.into(),
             user: user.into(),
             password: password.into(),
@@ -81,7 +89,7 @@ impl WebDav {
             let request = client.request(method.clone(), url.clone());
             if method == Method::PUT {
                 request
-                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
                     .body(body.to_vec())
             } else {
                 request
@@ -115,7 +123,7 @@ impl WebDav {
     async fn upload(&self, client: &Client, profiles: &[Profile]) -> Result<()> {
         ensure!(!profiles.is_empty(), "empty subscription list");
         let manifest = Manifest {
-            version: 1,
+            version: 2,
             subscriptions: profiles
                 .iter()
                 .map(|p| Subscription {
@@ -124,7 +132,7 @@ impl WebDav {
                 })
                 .collect(),
         };
-        let bytes = serde_json::to_vec(&manifest)?;
+        let bytes = vault::backup(self.passphrase.clone(), serde_json::to_vec(&manifest)?).await?;
         ensure!(bytes.len() <= MAX_MANIFEST, "manifest too large");
         let status = self
             .request(client, Method::from_bytes(b"MKCOL")?, &[])
@@ -156,9 +164,10 @@ impl WebDav {
             );
             bytes.extend_from_slice(&chunk);
         }
+        let bytes = vault::restore(self.passphrase.clone(), bytes).await?;
         let manifest: Manifest = serde_json::from_slice(&bytes)?;
         ensure!(
-            manifest.version == 1
+            manifest.version == 2
                 && !manifest.subscriptions.is_empty()
                 && manifest.subscriptions.len() <= MAX_PROFILES,
             "invalid subscription manifest"
@@ -200,6 +209,9 @@ impl Service {
                     .await?
                     .status();
                 ensure!(matches!(status.as_u16(), 200 | 404), "WebDAV unavailable");
+                if status.as_u16() == 200 {
+                    dav.download(&self.dav_client).await?;
+                }
                 Some(dav)
             }
             "panel.setWebDavAuto" => {

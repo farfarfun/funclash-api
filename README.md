@@ -4,7 +4,15 @@ Develop this package in [funclash-dev](https://github.com/farfarfun/funclash-dev
 
 Send `{"hello":{"protocol":2,"token":"…"}}` as the first text message. The welcome carries `config.service`. Later state changes arrive on `{"c":"core","p":{"service":{…}}}`. Commands use `{"c":"core","p":{"id":"1","method":"panel.setRunning","arguments":true}}`. Replies contain the same string id and either a result or an error. The workspace integration test exercises the protocol with a temporary HTTP subscription.
 
-Treat the link as an administrator credential. Use TLS off the loopback interface. Subscription addresses and proxy credentials are stored in the service data directory. Protect it and keep it outside the web directory.
+Keep the service directory private and outside the web directory. Use TLS off loopback. Only sessions with `welcome.config.owner` can call the following methods.
+
+| Command | Input | Result |
+| --- | --- | --- |
+| `panel.pair` | Unique label, 1–128 bytes | New random controller token, shown once |
+| `panel.devices` | null | Array of IDs and labels |
+| `panel.revoke` | ID | true, disconnects all sessions using that credential |
+
+Each link grants control of the service, including subscriptions and backups. Give a different link to each trusted controller. Only SHA-256 digests of controller tokens are stored. Already accepted operations may finish after revocation. The server rejects future calls from that device. Desktop sharing returns the address and fingerprint over the private pipe. The desktop injects the controller token into the URL fragment only after pairing.
 
 ## Shared subscriptions over WebDAV
 
@@ -12,18 +20,14 @@ The service advertises `webDav` in the welcome and subsequent service snapshots.
 
 | Command | Arguments | Result |
 | --- | --- | --- |
-| `panel.setWebDav` | `{"uri":"https://dav.example/private/","user":"name","password":"secret"}` or null to forget | true |
+| `panel.setWebDav` | `{"uri":"https://dav.example/private/","user":"name","password":"secret","passphrase":"separate backup passphrase"}` or null to forget | true |
 | `panel.setWebDavAuto` | boolean | true |
 | `panel.backupSubscriptions` | null | count uploaded |
 | `panel.restoreSubscriptions` | null | count added |
 
-Use a trusted HTTPS directory with Basic or Digest authentication. HTTP is accepted only on loopback. The service does not follow WebDAV redirects. Protect both the administration connection and the service's private `profiles.json`, which stores the WebDAV password in plaintext. Restrict write access to trusted administrators since the service fetches URLs supplied by the manifest.
+Use a trusted HTTPS directory with Basic or Digest authentication. HTTP is accepted only on loopback. The service does not follow WebDAV redirects. Use a separate backup passphrase of at least 12 characters on each host sharing the directory. An explicit upload replaces `FunClash/subscriptions-v2.enc`. The encrypted JSON manifest has version 2 and a list of subscription labels and URLs. Each file uses ChaCha20-Poly1305 with a random 12-byte nonce and a key derived with PBKDF2-HMAC-SHA256, 600,000 iterations and a random 16-byte salt. The nonce and salt follow the authenticated ciphertext. Empty uploads are rejected. Do not lose the passphrase.
 
-An explicit upload replaces `FunClash/subscriptions-v1.json` under that directory. The file contains sensitive subscription links in plaintext. Empty uploads are rejected.
-
-```json
-{"version":1,"subscriptions":[{"label":"Home","url":"https://example.org/sub"}]}
-```
+At startup the service encrypts any 2.0 local profiles into `profiles.enc` and removes the plaintext file. Configure WebDAV again and upload once. Old remote plaintext files must be removed separately after verifying recovery. Keep a private backup of the server key separate from the service data.
 
 Pulls add missing URLs and ignore duplicates. All new subscriptions must download and validate before any are saved. The first profile becomes active on an empty service. No existing profiles, selections or listener settings are overwritten. Automatic pulls are off by default and run on startup and every 15 minutes when enabled. There is no automatic upload. The manifest is limited to 2 MiB and 128 entries. A pull allows 120 seconds and 32 MiB of new profile data.
 

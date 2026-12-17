@@ -1,5 +1,6 @@
 use super::*;
 use serde::{Deserialize, Serialize};
+use std::io::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
 
@@ -141,9 +142,26 @@ impl Profiles {
         .await?
     }
 
-    pub fn load(path: &Path) -> Result<Self> {
+    pub async fn load(root: &Path, key: vault::Key) -> Result<Self> {
+        let path = root.join("profiles.enc");
+        let legacy = root.join("profiles.json");
         if path.try_exists()? {
-            return Ok(serde_json::from_reader(fs::File::open(path)?)?);
+            let data =
+                serde_json::from_slice(&vault::decrypt(&key, vault::LOCAL, fs::read(path)?)?)?;
+            ensure!(
+                !legacy.try_exists()?,
+                "both plaintext and encrypted service files exist"
+            );
+            return Ok(data);
+        }
+        if legacy.try_exists()? {
+            let mut data: Self = serde_json::from_reader(fs::File::open(&legacy)?)?;
+            data.webdav = None;
+            data.stage(root.to_path_buf(), key)
+                .await?
+                .persist_noclobber(&path)?;
+            fs::remove_file(legacy)?;
+            return Ok(data);
         }
         Ok(Self {
             profiles: vec![],
@@ -188,11 +206,15 @@ impl Profiles {
             .context("unknown profile")
     }
 
-    pub async fn stage(&self, root: PathBuf) -> Result<tempfile::NamedTempFile> {
+    pub async fn stage(&self, root: PathBuf, key: vault::Key) -> Result<tempfile::NamedTempFile> {
         let data = self.clone();
         tokio::task::spawn_blocking(move || {
             let mut file = tempfile::NamedTempFile::new_in(root)?;
-            serde_json::to_writer(&mut file, &data)?;
+            file.write_all(&vault::seal(
+                &key,
+                vault::LOCAL,
+                serde_json::to_vec(&data)?,
+            )?)?;
             file.as_file().sync_all()?;
             Ok(file)
         })

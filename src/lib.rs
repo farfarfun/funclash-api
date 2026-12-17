@@ -28,6 +28,10 @@ use subtle::ConstantTimeEq;
 use tokio::{sync::broadcast, time::timeout};
 use tower_http::services::ServeDir;
 
+mod access;
+mod keys;
+pub use access::Access;
+
 const PROTOCOL: u8 = 2;
 
 fn frame(payload: Value) -> String {
@@ -35,7 +39,7 @@ fn frame(payload: Value) -> String {
 }
 
 fn token(root: &Path) -> Result<String> {
-    let path = root.join("panel.token");
+    let path = root.join("owner.token");
     if !path.try_exists()? {
         let mut file = tempfile::NamedTempFile::new_in(root)?;
         writeln!(
@@ -46,7 +50,7 @@ fn token(root: &Path) -> Result<String> {
         file.persist_noclobber(&path)?;
     }
     let token = fs::read_to_string(path)?.trim().to_owned();
-    ensure!(token.len() >= 32, "invalid panel.token");
+    ensure!(token.len() >= 32, "invalid owner.token");
     Ok(token)
 }
 
@@ -62,19 +66,21 @@ pub async fn serve(
         listen,
         port,
         None,
+        None,
         #[cfg(target_os = "android")]
         None,
     )
     .await
 }
 
-type Ready = tokio::sync::oneshot::Sender<String>;
+type Ready = tokio::sync::oneshot::Sender<(String, Arc<Access>)>;
 
 pub async fn managed(
     root: PathBuf,
     web: Option<PathBuf>,
     port: u16,
     ready: Ready,
+    key: Option<[u8; 32]>,
     #[cfg(target_os = "android")] tunnel: OpenTunnel,
 ) -> Result<()> {
     run(
@@ -83,6 +89,7 @@ pub async fn managed(
         ([127, 0, 0, 1], 0).into(),
         port,
         Some(ready),
+        key,
         #[cfg(target_os = "android")]
         Some(tunnel),
     )
@@ -95,6 +102,7 @@ async fn run(
     listen: SocketAddr,
     port: u16,
     ready: Option<Ready>,
+    key: Option<[u8; 32]>,
     #[cfg(target_os = "android")] tunnel: Option<OpenTunnel>,
 ) -> Result<()> {
     let mut directory = fs::DirBuilder::new();
@@ -103,13 +111,13 @@ async fn run(
     directory.recursive(true).create(&root)?;
     let root = root.canonicalize()?;
     let mut app = Router::new().route("/bridge", get(upgrade));
-    if let Some(web) = web {
-        let web = web.canonicalize().context("missing web directory")?;
+    let web = web
+        .map(|w| w.canonicalize())
+        .transpose()
+        .context("missing web directory")?;
+    if let Some(web) = &web {
         ensure!(web.join("index.html").is_file(), "missing web/index.html");
-        ensure!(
-            !root.starts_with(&web),
-            "data must be outside web directory"
-        );
+        ensure!(!root.starts_with(web), "data must be outside web directory");
         app = app.fallback_service(ServeDir::new(web));
     }
     let lock = fs::File::options()
@@ -118,15 +126,16 @@ async fn run(
         .truncate(false)
         .open(root.join(".service.lock"))?;
     lock.try_lock().context("data directory is in use")?;
-    let secret = if ready.is_some() && cfg!(target_os = "android") {
-        URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>())
-    } else {
-        token(&root)?
+    let access = Access::load(&root, ready.is_some())?;
+    let key = match key {
+        Some(key) => key,
+        None => keys::load(&root, web.as_deref())?,
     };
     let listener = tokio::net::TcpListener::bind(listen).await?;
     let host = Service::open(
         root.clone(),
         port,
+        key,
         #[cfg(target_os = "android")]
         tunnel,
     )
@@ -135,17 +144,20 @@ async fn run(
         let addr = listener.local_addr()?;
         ensure!(
             sender
-                .send(format!("http://{addr}/#token={secret}"))
+                .send((
+                    format!("http://{addr}/#token={}", access.owner()),
+                    access.clone()
+                ))
                 .is_ok(),
             "host closed"
         );
     } else {
         eprintln!(
             "Panel http://{listen}/  Token file {}",
-            root.join("panel.token").display()
+            root.join("owner.token").display()
         );
     }
-    let app = app.with_state((host.clone(), secret));
+    let app = app.with_state((host.clone(), access));
     tokio::select! {
         result=axum::serve(listener,app).into_future()=> result?,
         _=host.sample()=>{},
@@ -156,7 +168,7 @@ async fn run(
 }
 
 async fn upgrade(
-    State((host, secret)): State<(Arc<Service>, String)>,
+    State((host, access)): State<(Arc<Service>, Arc<Access>)>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> std::result::Result<Response, StatusCode> {
@@ -181,7 +193,7 @@ async fn upgrade(
         .max_message_size(65536)
         .max_frame_size(65536)
         .on_upgrade(move |socket| async move {
-            let _ = session(socket, host, &secret).await;
+            let _ = session(socket, host, access).await;
         }))
 }
 
@@ -196,13 +208,17 @@ async fn send(socket: &mut WebSocket, message: String) -> Result<()> {
 
 async fn answer(
     socket: &mut WebSocket,
-    host: &Service,
+    host: Arc<Service>,
+    access: Arc<Access>,
+    owner: bool,
     queue: &mut VecDeque<Message>,
     call: &Value,
 ) -> Result<String> {
     let id = call["id"].as_str().context("missing id")?;
     let method = call["method"].as_str().context("missing method")?;
-    let request = host.call(method, &call["arguments"]);
+    let name = method.to_owned();
+    let args = call["arguments"].clone();
+    let request = tokio::spawn(async move { access.call(&host, owner, &name, &args).await });
     tokio::pin!(request);
     let result = loop {
         tokio::select! {
@@ -221,7 +237,7 @@ async fn answer(
             }
         }
     };
-    Ok(match result {
+    Ok(match result? {
         Ok(value) => frame(json!({"id":id,"result":value})),
         Err(_) => frame(
             json!({"id":id,"error":{"code":"core_error","message":format!("{method} failed")}}),
@@ -229,27 +245,33 @@ async fn answer(
     })
 }
 
-async fn session(mut socket: WebSocket, host: Arc<Service>, secret: &str) -> Result<()> {
+async fn session(mut socket: WebSocket, host: Arc<Service>, access: Arc<Access>) -> Result<()> {
     let hello: Value = match timeout(Duration::from_secs(10), socket.recv()).await? {
         Some(Ok(Message::Text(text))) => serde_json::from_str(&text)?,
         _ => return Ok(()),
     };
     let hello = &hello["hello"];
     let token = hello["token"].as_str().unwrap_or_default();
-    let reject = if hello["protocol"] != PROTOCOL {
-        Some("protocolMismatch")
-    } else if !bool::from(secret.as_bytes().ct_eq(token.as_bytes())) {
-        Some("badToken")
-    } else {
-        None
-    };
-    if let Some(reason) = reject {
-        return send(&mut socket, json!({"reject":{"reason":reason}}).to_string()).await;
+    if hello["protocol"] != PROTOCOL {
+        return send(
+            &mut socket,
+            json!({"reject":{"reason":"protocolMismatch"}}).to_string(),
+        )
+        .await;
     }
+    let Some((owner, revoked)) = access.authenticate(token) else {
+        return send(
+            &mut socket,
+            json!({"reject":{"reason":"badToken"}}).to_string(),
+        )
+        .await;
+    };
+    tokio::pin!(revoked);
     let mut updates = host.updates();
     let mut queue = VecDeque::new();
     let mut traffic = None::<broadcast::Receiver<Value>>;
-    let config = json!({"service":updates.borrow_and_update().clone(), "themeProps":{}});
+    let config =
+        json!({"owner":owner,"service":updates.borrow_and_update().clone(), "themeProps":{}});
     send(
         &mut socket,
         json!({"welcome":{"protocol":PROTOCOL,"config":config}}).to_string(),
@@ -257,6 +279,8 @@ async fn session(mut socket: WebSocket, host: Arc<Service>, secret: &str) -> Res
     .await?;
     loop {
         let reply = tokio::select! {
+            biased;
+            _=&mut revoked=>break,
             result=updates.changed()=>{
                 result?;
                 let data=updates.borrow_and_update().clone();
@@ -281,7 +305,15 @@ async fn session(mut socket: WebSocket, host: Arc<Service>, secret: &str) -> Res
                     traffic=watch.then(||host.traffic());
                     continue;
                 }
-                answer(&mut socket, &host, &mut queue, call).await?
+                {
+                    let reply = answer(&mut socket, host.clone(), access.clone(), owner, &mut queue, call);
+                    tokio::pin!(reply);
+                    tokio::select!{
+                        biased;
+                        _=&mut revoked=>break,
+                        result=&mut reply=>result?,
+                    }
+                }
             }
         };
         send(&mut socket, reply).await?;

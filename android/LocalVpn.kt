@@ -16,13 +16,16 @@ internal object ServiceState {
     private val waiting = mutableListOf<(String?) -> Unit>()
     private var active: LocalVpn? = null
     private var link: String? = null
-    private var starting = false
+    private var key: ByteArray? = null
+    private val main = Handler(Looper.getMainLooper())
+    private val timeout = Runnable { if (active == null) finish(null) }
 
-    fun connect(context: Context, reply: (String?) -> Unit) {
+    fun connect(context: Context, secret: ByteArray, reply: (String?) -> Unit) {
         link?.let { reply(it); return }
         waiting.add(reply)
-        if (starting) return
-        starting = true
+        if (key != null || active != null) return
+        key = secret
+        main.postDelayed(timeout, 20000)
         try {
             context.startForegroundService(Intent(context, LocalVpn::class.java))
         } catch (_: Exception) {
@@ -30,10 +33,11 @@ internal object ServiceState {
         }
     }
 
-    fun attach(service: LocalVpn): Boolean {
-        if (active != null) return false
+    fun attach(service: LocalVpn): ByteArray? {
+        if (active != null) return null
+        val secret = key ?: return null
         active = service
-        return true
+        return secret
     }
 
     fun ready(service: LocalVpn, value: String) {
@@ -49,7 +53,8 @@ internal object ServiceState {
 
     private fun finish(value: String?) {
         link = value
-        starting = false
+        main.removeCallbacks(timeout)
+        key = null
         val callbacks = waiting.toList()
         waiting.clear()
         callbacks.forEach { it(value) }
@@ -61,17 +66,18 @@ class LocalVpn : VpnService() {
         private val worker = Executors.newSingleThreadExecutor()
         init { System.loadLibrary("funclash_android") }
     }
-    private external fun runHost(path: String)
+    private external fun runHost(path: String, key: ByteArray)
     private external fun stopHost()
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var closing = false
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == "end") {
-            stopSelf()
+            shutdown()
             return START_NOT_STICKY
         }
-        if (!ServiceState.attach(this)) return START_NOT_STICKY
+        val key = ServiceState.attach(this) ?: return START_NOT_STICKY
+        closing = false
         val channel = "local_service"
         getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(channel, "FunClash", NotificationManager.IMPORTANCE_LOW)
@@ -87,7 +93,7 @@ class LocalVpn : VpnService() {
             .build())
         worker.execute {
             try {
-                if (!closing) runHost(noBackupFilesDir.resolve("service").absolutePath)
+                if (!closing) runHost(noBackupFilesDir.resolve("service").absolutePath, key)
             } finally {
                 main.post {
                     if (ServiceState.detach(this)) stopSelf()
@@ -98,7 +104,9 @@ class LocalVpn : VpnService() {
     }
 
     fun onReady(value: String) {
-        if (closing) stopHost() else main.post { ServiceState.ready(this, value) }
+        main.post {
+            if (closing) stopHost() else ServiceState.ready(this, value)
+        }
     }
 
     fun establishTunnel(settings: String): Int {
@@ -123,7 +131,14 @@ class LocalVpn : VpnService() {
     }
 
     override fun onRevoke() {
-        main.post { stopSelf() }
+        closing = true
+        main.post { shutdown() }
+    }
+
+    private fun shutdown() {
+        closing = true
+        if (ServiceState.detach(this)) stopHost()
+        stopSelf()
     }
 
     override fun onDestroy() {

@@ -16,3 +16,5 @@ tokio = { version = "1", features = ["sync", "time"] }
 url = "2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 digest_auth = "0.3"
+ring = "0.17"
+rand = "0.9"

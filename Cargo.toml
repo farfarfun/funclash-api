@@ -16,3 +16,5 @@ subtle = "2"
 tempfile = "3"
 tokio = { version = "1", features = ["net", "sync", "time", "macros"] }
 tower-http = { version = "0.6", features = ["fs"] }
+sha2 = "0.10"
+serde = { version = "1", features = ["derive"] }
