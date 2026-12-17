@@ -1,0 +1,152 @@
+use super::*;
+use serde::{Deserialize, Serialize};
+use std::time::{SystemTime, UNIX_EPOCH};
+use url::Url;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Profile {
+    pub id: String,
+    pub label: String,
+    pub url: String,
+    pub updated: u64,
+    nodes: Arc<Value>,
+    pub picks: Value,
+}
+
+pub(super) fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+impl Profile {
+    pub fn summary(&self) -> Value {
+        json!({"id": self.id, "label":self.label, "updated":self.updated, "picks": self.picks})
+    }
+
+    pub fn config(&self, mode: &str, port: u16) -> Value {
+        let names: Vec<_> = self
+            .nodes
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| &p["name"])
+            .collect();
+        json!({
+            "mixed-port": port, "bind-address": "127.0.0.1", "allow-lan": false,
+            "mode": mode, "proxies": self.nodes,
+            "proxy-groups":[{"type":"select","name":"Proxy","proxies":names}],
+            "rules":["MATCH,Proxy"]
+        })
+    }
+
+    pub async fn download(client: &Engine, source: &str, label: &str) -> Result<Self> {
+        ensure!(
+            source.len() <= 8192 && label.len() <= 256,
+            "invalid subscription"
+        );
+        let mut url = Url::parse(source)?;
+        let host = url.host_str().context("missing host")?.to_owned();
+        for _ in 0..5 {
+            ensure!(
+                matches!(url.scheme(), "http" | "https")
+                    && url.username().is_empty()
+                    && url.password().is_none(),
+                "invalid subscription URL"
+            );
+            let request = http::Request::get(url.as_str())
+                .header("user-agent", "Clash.Meta/FunClash")
+                .body(Vec::new())?;
+            let (response, truncated, _) = client.request_with("DIRECT", request, 8 << 20).await?;
+            if response.status().is_redirection() {
+                let location = response
+                    .headers()
+                    .get("location")
+                    .context("missing redirect")?
+                    .to_str()?;
+                let next = url.join(location)?;
+                ensure!(
+                    url.scheme() != "https" || next.scheme() == "https",
+                    "insecure redirect"
+                );
+                url = next;
+                continue;
+            }
+            ensure!(
+                response.status().is_success() && !truncated,
+                "subscription download failed"
+            );
+            let nodes = tokio::task::spawn_blocking(move || -> Result<Value> {
+                let nodes = Engine::subscription(std::str::from_utf8(response.body())?)?;
+                ensure!(
+                    !nodes.is_empty() && nodes.len() <= 10000,
+                    "invalid node count"
+                );
+                Ok(json!(nodes))
+            })
+            .await??;
+            return Ok(Self {
+                id: now().to_string(),
+                label: if label.is_empty() {
+                    host
+                } else {
+                    label.to_owned()
+                },
+                url: source.to_owned(),
+                updated: now(),
+                nodes: Arc::new(nodes),
+                picks: json!({}),
+            });
+        }
+        bail!("too many redirects")
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Profiles {
+    pub profiles: Vec<Profile>,
+    pub active: Option<String>,
+    pub mode: String,
+    pub running: bool,
+    #[serde(skip)]
+    pub started: Option<u64>,
+}
+
+impl Profiles {
+    pub fn load(path: &Path) -> Result<Self> {
+        if path.try_exists()? {
+            return Ok(serde_json::from_reader(fs::File::open(path)?)?);
+        }
+        Ok(Self {
+            profiles: vec![],
+            active: None,
+            mode: "rule".into(),
+            running: false,
+            started: None,
+        })
+    }
+
+    pub fn snapshot(&self) -> Value {
+        let profiles: Vec<_> = self.profiles.iter().map(Profile::summary).collect();
+        json!({"profiles":profiles, "active":self.active, "mode":self.mode, "startedAt":self.started})
+    }
+
+    pub fn get(&self, id: &str) -> Result<&Profile> {
+        self.profiles
+            .iter()
+            .find(|p| p.id == id)
+            .context("unknown profile")
+    }
+
+    pub async fn stage(&self, root: PathBuf) -> Result<tempfile::NamedTempFile> {
+        let data = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut file = tempfile::NamedTempFile::new_in(root)?;
+            serde_json::to_writer(&mut file, &data)?;
+            file.as_file().sync_all()?;
+            Ok(file)
+        })
+        .await?
+    }
+}

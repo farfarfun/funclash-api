@@ -1,0 +1,16 @@
+[package]
+name = "funclash-service"
+version.workspace = true
+edition = "2024"
+publish = false
+
+[dependencies]
+funclash-core = { path = "../../funclash/core" }
+funroute = { path = "../../funroute" }
+anyhow = "1"
+http = "1"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["sync", "time"] }
+url = "2"

@@ -1,0 +1,17 @@
+[package]
+name = "funclash-api"
+version.workspace = true
+edition = "2024"
+publish = false
+
+[dependencies]
+funclash-service = { path = "service" }
+anyhow = "1"
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
+rand = "0.9"
+serde_json = "1"
+subtle = "2"
+tempfile = "3"
+tokio = { version = "1", features = ["net", "sync", "time", "macros"] }
+tower-http = { version = "0.6", features = ["fs"] }
