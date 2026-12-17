@@ -22,7 +22,12 @@ fn string(value: &Value) -> Result<&str> {
     value.as_str().context("invalid_arguments")
 }
 
+#[cfg(target_os = "android")]
+pub type OpenTunnel = Arc<dyn Fn(&Engine) -> Result<std::os::fd::OwnedFd> + Send + Sync>;
+
 struct State {
+    #[cfg(target_os = "android")]
+    tunnel: Option<OpenTunnel>,
     data: Profiles,
     engine: Option<Engine>,
     listener: Option<Running>,
@@ -34,7 +39,16 @@ impl State {
             let next = engine.clone().context("missing active profile")?;
             match self.listener.as_mut() {
                 Some(listener) => listener.reload(next).await?,
-                None => self.listener = Some(next.start().await?),
+                None => {
+                    #[cfg(target_os = "android")]
+                    if let Some(open) = &self.tunnel {
+                        let fd = open(&next)?;
+                        self.listener = Some(next.start_with_tun_fd(fd).await?);
+                        self.engine = engine;
+                        return Ok(());
+                    }
+                    self.listener = Some(next.start().await?);
+                }
             }
         } else {
             self.listener = None;
@@ -73,10 +87,16 @@ impl Service {
         self.traffic.subscribe()
     }
 
-    pub async fn open(root: PathBuf, port: u16) -> Result<Arc<Self>> {
+    pub async fn open(
+        root: PathBuf,
+        port: u16,
+        #[cfg(target_os = "android")] tunnel: Option<OpenTunnel>,
+    ) -> Result<Arc<Self>> {
         let data = Profiles::load(&root.join("profiles.json"))?;
         let engine = data.engine(port).await?;
         let mut state = State {
+            #[cfg(target_os = "android")]
+            tunnel,
             data,
             engine,
             listener: None,

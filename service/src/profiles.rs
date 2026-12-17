@@ -123,6 +123,12 @@ impl Profiles {
         let mode = self.mode.clone();
         tokio::task::spawn_blocking(move || {
             let config = profile.config(&mode, port);
+            #[cfg(target_os = "android")]
+            let config = {
+                let mut value = config;
+                value["tun"] = json!({"enable":true,"stack":"mips","auto-route":true,"mtu":1400});
+                value
+            };
             let engine = Engine::from_yaml(&serde_json::to_string(&config)?)?;
             if let Some(picks) = profile.picks.as_object() {
                 for (group, member) in picks {

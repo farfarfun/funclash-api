@@ -30,3 +30,9 @@ Pulls add missing URLs and ignore duplicates. All new subscriptions must downloa
 ## Standalone service and license
 
 The API and its service package use the [MIT License](LICENSE) in this revision. Prior releases retain their original licensing. The service uses the FunRoute Rust library directly. It owns each active engine and listener and does not require Flutter, the native client bridge or a client checkout. The optional Web panel has its own license.
+
+## Host integration
+
+The CLI calls `serve` for an explicit listener or `managed` for a private ephemeral loopback listener. Both expose the same commands and state. Managed hosts receive a private connection link over a one-shot channel. The CLI owns optional LAN TLS and the desktop lifetime.
+
+The `android` crate provides a JNI library. Android's foreground VPN service starts the API without Web assets. The API requests a tunnel only when a proxy starts. The service applies the engine's routes, MTU and addresses, excludes its own application to avoid routing loops, and transfers ownership of the descriptor to the engine. Managed Android tokens are ephemeral. The assembly repository supplies the Android permission adapter. Flutter source is maintained in [funclash-client](https://github.com/farfarfun/funclash-client).

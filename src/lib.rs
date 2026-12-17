@@ -12,6 +12,8 @@ use axum::{
     routing::get,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+#[cfg(target_os = "android")]
+pub use funclash_service::OpenTunnel;
 use funclash_service::Service;
 use serde_json::{Value, json};
 use std::{
@@ -54,6 +56,47 @@ pub async fn serve(
     listen: SocketAddr,
     port: u16,
 ) -> Result<()> {
+    run(
+        root,
+        web,
+        listen,
+        port,
+        None,
+        #[cfg(target_os = "android")]
+        None,
+    )
+    .await
+}
+
+type Ready = tokio::sync::oneshot::Sender<String>;
+
+pub async fn managed(
+    root: PathBuf,
+    web: Option<PathBuf>,
+    port: u16,
+    ready: Ready,
+    #[cfg(target_os = "android")] tunnel: OpenTunnel,
+) -> Result<()> {
+    run(
+        root,
+        web,
+        ([127, 0, 0, 1], 0).into(),
+        port,
+        Some(ready),
+        #[cfg(target_os = "android")]
+        Some(tunnel),
+    )
+    .await
+}
+
+async fn run(
+    root: PathBuf,
+    web: Option<PathBuf>,
+    listen: SocketAddr,
+    port: u16,
+    ready: Option<Ready>,
+    #[cfg(target_os = "android")] tunnel: Option<OpenTunnel>,
+) -> Result<()> {
     let mut directory = fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut directory, 0o700);
@@ -75,14 +118,34 @@ pub async fn serve(
         .truncate(false)
         .open(root.join(".service.lock"))?;
     lock.try_lock().context("data directory is in use")?;
-    let secret = token(&root)?;
+    let secret = if ready.is_some() && cfg!(target_os = "android") {
+        URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>())
+    } else {
+        token(&root)?
+    };
     let listener = tokio::net::TcpListener::bind(listen).await?;
-    let host = Service::open(root.clone(), port).await?;
+    let host = Service::open(
+        root.clone(),
+        port,
+        #[cfg(target_os = "android")]
+        tunnel,
+    )
+    .await?;
+    if let Some(sender) = ready {
+        let addr = listener.local_addr()?;
+        ensure!(
+            sender
+                .send(format!("http://{addr}/#token={secret}"))
+                .is_ok(),
+            "host closed"
+        );
+    } else {
+        eprintln!(
+            "Panel http://{listen}/  Token file {}",
+            root.join("panel.token").display()
+        );
+    }
     let app = app.with_state((host.clone(), secret));
-    eprintln!(
-        "Panel http://{listen}/  Token file {}",
-        root.join("panel.token").display()
-    );
     tokio::select! {
         result=axum::serve(listener,app).into_future()=> result?,
         _=host.sample()=>{},
