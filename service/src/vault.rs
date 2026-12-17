@@ -25,7 +25,8 @@ pub fn seal(key: &Key, purpose: &[u8], mut bytes: Vec<u8>) -> Result<Vec<u8>> {
 
 pub fn decrypt(key: &Key, purpose: &[u8], mut bytes: Vec<u8>) -> Result<Vec<u8>> {
     ensure!(bytes.len() >= 28, "invalid ciphertext");
-    let (data, nonce) = bytes.split_at_mut(bytes.len() - 12);
+    let offset = bytes.len() - 12;
+    let (data, nonce) = bytes.split_at_mut(offset);
     let plaintext = cipher(key)
         .open_in_place(
             aead::Nonce::try_assume_unique_for_key(nonce).unwrap(),
