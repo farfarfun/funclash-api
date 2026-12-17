@@ -27,13 +27,13 @@ The service advertises `webDav` in the welcome and subsequent service snapshots.
 
 Use a trusted HTTPS directory with Basic or Digest authentication. HTTP is accepted only on loopback. The service does not follow WebDAV redirects. Use a separate backup passphrase of at least 12 characters on each host sharing the directory. An explicit upload replaces `FunClash/subscriptions-v2.enc`. The encrypted JSON manifest has version 2 and a list of subscription labels and URLs. Each file uses ChaCha20-Poly1305 with a random 12-byte nonce and a key derived with PBKDF2-HMAC-SHA256, 600,000 iterations and a random 16-byte salt. The nonce and salt follow the authenticated ciphertext. Empty uploads are rejected. Do not lose the passphrase.
 
-At startup the service encrypts any 2.0 local profiles into `profiles.enc` and removes the plaintext file. Configure WebDAV again and upload once. Old remote plaintext files must be removed separately after verifying recovery. Keep a private backup of the server key separate from the service data.
+The service stores profiles and WebDAV credentials in the encrypted `profiles.enc` file. Keep a private backup of the server key separate from the service data.
 
 Pulls add missing URLs and ignore duplicates. All new subscriptions must download and validate before any are saved. The first profile becomes active on an empty service. No existing profiles, selections or listener settings are overwritten. Automatic pulls are off by default and run on startup and every 15 minutes when enabled. There is no automatic upload. The manifest is limited to 2 MiB and 128 entries. A pull allows 120 seconds and 32 MiB of new profile data.
 
 ## Standalone service and license
 
-The API and its service package use the [MIT License](LICENSE) in this revision. Prior releases retain their original licensing. The service uses the FunRoute Rust library directly. It owns each active engine and listener and does not require Flutter, the native client bridge or a client checkout. The optional Web panel has its own license.
+The API and its service package use the [MIT License](LICENSE). The service uses the FunRoute Rust library directly. It owns each active engine and listener and does not require Flutter, the native client bridge or a client checkout. The optional Web panel has its own license.
 
 ## Host integration
 
