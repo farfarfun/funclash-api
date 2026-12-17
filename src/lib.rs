@@ -15,6 +15,7 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use funclash_service::Service;
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     fs,
     path::{Path, PathBuf},
     sync::Arc,
@@ -130,6 +131,41 @@ async fn send(socket: &mut WebSocket, message: String) -> Result<()> {
     Ok(())
 }
 
+async fn answer(
+    socket: &mut WebSocket,
+    host: &Service,
+    queue: &mut VecDeque<Message>,
+    call: &Value,
+) -> Result<String> {
+    let id = call["id"].as_str().context("missing id")?;
+    let method = call["method"].as_str().context("missing method")?;
+    let request = host.call(method, &call["arguments"]);
+    tokio::pin!(request);
+    let result = loop {
+        tokio::select! {
+            result = &mut request => break result,
+            message = socket.recv(), if queue.len() < 8 => match message {
+                Some(Ok(text @ Message::Text(_))) => queue.push_back(text),
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => (),
+                // Finish an in-flight commit even if its caller disconnected.
+                _ => break request.await,
+            },
+            _ = tokio::time::sleep(Duration::from_secs(15)) => {
+                let ping = socket.send(Message::Ping(Default::default()));
+                if !matches!(timeout(Duration::from_secs(5), ping).await, Ok(Ok(()))) {
+                    break request.await;
+                }
+            }
+        }
+    };
+    Ok(match result {
+        Ok(value) => frame(json!({"id":id,"result":value})),
+        Err(_) => frame(
+            json!({"id":id,"error":{"code":"core_error","message":format!("{method} failed")}}),
+        ),
+    })
+}
+
 async fn session(mut socket: WebSocket, host: Arc<Service>, secret: &str) -> Result<()> {
     let hello: Value = match timeout(Duration::from_secs(10), socket.recv()).await? {
         Some(Ok(Message::Text(text))) => serde_json::from_str(&text)?,
@@ -148,6 +184,7 @@ async fn session(mut socket: WebSocket, host: Arc<Service>, secret: &str) -> Res
         return send(&mut socket, json!({"reject":{"reason":reason}}).to_string()).await;
     }
     let mut updates = host.updates();
+    let mut queue = VecDeque::new();
     let mut traffic = None::<broadcast::Receiver<Value>>;
     let config = json!({"service":updates.borrow_and_update().clone(), "themeProps":{}});
     send(
@@ -163,7 +200,12 @@ async fn session(mut socket: WebSocket, host: Arc<Service>, secret: &str) -> Res
                 frame(json!({"service":data}))
             }
             sample=async {traffic.as_mut().unwrap().recv().await}, if traffic.is_some()=>match sample {Ok(message)=>frame(json!({"traffic":message})), Err(_)=>continue},
-            message=socket.recv()=>{
+            message=async {
+                match queue.pop_front() {
+                    Some(message) => Some(Ok(message)),
+                    None => socket.recv().await,
+                }
+            }=>{
                 let text=match message {
                     Some(Ok(Message::Text(text)))=>text,
                     Some(Ok(Message::Ping(_) | Message::Pong(_)))=>continue,
@@ -176,12 +218,7 @@ async fn session(mut socket: WebSocket, host: Arc<Service>, secret: &str) -> Res
                     traffic=watch.then(||host.traffic());
                     continue;
                 }
-                let id=call["id"].as_str().context("missing id")?;
-                let method=call["method"].as_str().context("missing method")?;
-                match host.call(method,&call["arguments"]).await {
-                    Ok(result)=>frame(json!({"id":id,"result":result})),
-                    Err(_)=>frame(json!({"id":id,"error":{"code":"core_error","message":format!("{method} failed")}})),
-                }
+                answer(&mut socket, &host, &mut queue, call).await?
             }
         };
         send(&mut socket, reply).await?;
