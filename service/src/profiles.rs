@@ -10,6 +10,8 @@ pub(super) struct Profile {
     pub label: String,
     pub url: String,
     pub updated: u64,
+    #[serde(default)]
+    quota: Option<Value>,
     nodes: Arc<Value>,
     pub picks: Value,
 }
@@ -23,7 +25,7 @@ pub(super) fn now() -> u64 {
 
 impl Profile {
     pub fn summary(&self) -> Value {
-        json!({"id": self.id, "label":self.label, "updated":self.updated, "picks": self.picks})
+        json!({"id": self.id, "label":self.label, "updated":self.updated, "quota":self.quota, "picks": self.picks})
     }
 
     fn config(&self, mode: &str, port: u16) -> Value {
@@ -78,6 +80,22 @@ impl Profile {
                 response.status().is_success() && !truncated,
                 "subscription download failed"
             );
+            let quota = response
+                .headers()
+                .get("subscription-userinfo")
+                .and_then(|header| {
+                    let mut quota = json!({});
+                    for field in header.to_str().ok()?.split(';') {
+                        if let Some((key, raw)) = field.trim().split_once('=')
+                            && matches!(key, "upload" | "download" | "total" | "expire")
+                            && let Ok(value) = raw.trim().parse::<u64>()
+                            && value <= 9_007_199_254_740_991
+                        {
+                            quota[key] = json!(value);
+                        }
+                    }
+                    Some(quota)
+                });
             let nodes = tokio::task::spawn_blocking(move || -> Result<Value> {
                 let nodes = Engine::subscription(std::str::from_utf8(response.body())?)?;
                 ensure!(
@@ -96,6 +114,7 @@ impl Profile {
                 },
                 url: source.to_owned(),
                 updated: now(),
+                quota,
                 nodes: Arc::new(nodes),
                 picks: json!({}),
             });

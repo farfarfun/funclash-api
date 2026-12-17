@@ -13,6 +13,7 @@ use tokio::{
     time::timeout,
 };
 
+mod activity;
 mod profiles;
 mod vault;
 mod webdav;
@@ -32,10 +33,15 @@ struct State {
     data: Profiles,
     engine: Option<Engine>,
     listener: Option<Running>,
+    activity: Option<activity::Activity>,
 }
 
 impl State {
     async fn activate(&mut self, engine: Option<Engine>, running: bool) -> Result<()> {
+        let activity = engine
+            .as_ref()
+            .filter(|_| running)
+            .map(activity::Activity::new);
         if running {
             let next = engine.clone().context("missing active profile")?;
             match self.listener.as_mut() {
@@ -45,6 +51,7 @@ impl State {
                     if let Some(open) = &self.tunnel {
                         let fd = open(&next)?;
                         self.listener = Some(next.start_with_tun_fd(fd).await?);
+                        self.activity = activity;
                         self.engine = engine;
                         return Ok(());
                     }
@@ -54,6 +61,7 @@ impl State {
         } else {
             self.listener = None;
         }
+        self.activity = activity;
         self.engine = engine;
         Ok(())
     }
@@ -103,6 +111,7 @@ impl Service {
             data,
             engine,
             listener: None,
+            activity: None,
         };
         if state.data.running {
             match state.activate(state.engine.clone(), true).await {
@@ -141,6 +150,17 @@ impl Service {
             | "panel.backupSubscriptions"
             | "panel.restoreSubscriptions" => return self.webdav(method, args).await,
             "panel.getStartTime" => return Ok(self.updates.borrow()["startedAt"].clone()),
+            "panel.delays" => return self.delays(args).await,
+            "panel.activity" => {
+                let mut state = self.state.lock().await;
+                let State {
+                    activity, engine, ..
+                } = &mut *state;
+                return match (activity, engine) {
+                    (Some(activity), Some(engine)) => activity.rows(engine, string(args)?),
+                    _ => Ok(json!([])),
+                };
+            }
             "getProxies" => return Ok(self.state.lock().await.proxies()),
             _ => {}
         }
@@ -290,12 +310,18 @@ impl Service {
             if self.traffic.receiver_count() == 0 {
                 continue;
             }
-            let state = self.state.lock().await;
+            let mut state = self.state.lock().await;
+            let (requests, dns) = state
+                .activity
+                .as_mut()
+                .map(activity::Activity::counts)
+                .unwrap_or_default();
             if state.listener.is_some()
                 && let Some(engine) = &state.engine
             {
                 let counters = engine.traffic();
                 let _ = self.traffic.send(json!({
+                    "requests":requests,"dns":dns,"live":engine.connection_count(),
                     "rate":{"up":counters["up"], "down":counters["down"]},
                     "total":{"up":counters["upTotal"], "down":counters["downTotal"]}
                 }));

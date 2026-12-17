@@ -40,3 +40,9 @@ The API and its service package use the [MIT License](LICENSE) in this revision.
 The CLI calls `serve` for an explicit listener or `managed` for a private ephemeral loopback listener. Both expose the same commands and state. Managed hosts receive a private connection link over a one-shot channel. The CLI owns optional LAN TLS and the desktop lifetime.
 
 The `android` crate provides a JNI library. Android's foreground VPN service starts the API without Web assets. The API requests a tunnel only when a proxy starts. The service applies the engine's routes, MTU and addresses, excludes its own application to avoid routing loops, and transfers ownership of the descriptor to the engine. Managed Android tokens are ephemeral. The assembly repository supplies the Android permission adapter. Flutter source is maintained in [funclash-client](https://github.com/farfarfun/funclash-client).
+
+## Dashboard data
+
+Traffic samples include counts for live connections, recent requests and DNS queries. The authenticated `panel.activity` command accepts `live`, `requests` or `dns`. It returns at most 200 active connections or the latest 100 events in memory. The response omits process paths, credentials and DNS answer bodies. Activity resets with the engine. Only grant access to trusted controllers.
+
+`panel.delays` accepts an active `profileId` and up to six `nodes`. An explicit test probes https://www.gstatic.com/generate_204 through each named outbound and returns milliseconds or null for an unsuccessful probe. Profile summaries optionally expose numeric quota fields from the subscription provider.
