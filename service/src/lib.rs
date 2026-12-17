@@ -1,6 +1,5 @@
 use anyhow::{Context, Result, bail, ensure};
-use funclash_core::Core;
-use funroute::Engine;
+use funroute::{Engine, Running};
 use profiles::{Profile, Profiles, now};
 use serde_json::{Value, json};
 use std::{
@@ -9,8 +8,10 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::sync::{Mutex, broadcast, mpsc};
-use tokio::{sync::watch, time::timeout};
+use tokio::{
+    sync::{Mutex, broadcast, watch},
+    time::timeout,
+};
 
 mod profiles;
 mod webdav;
@@ -21,12 +22,42 @@ fn string(value: &Value) -> Result<&str> {
     value.as_str().context("invalid_arguments")
 }
 
+struct State {
+    data: Profiles,
+    engine: Option<Engine>,
+    listener: Option<Running>,
+}
+
+impl State {
+    async fn activate(&mut self, engine: Option<Engine>, running: bool) -> Result<()> {
+        if running {
+            let next = engine.clone().context("missing active profile")?;
+            match self.listener.as_mut() {
+                Some(listener) => listener.reload(next).await?,
+                None => self.listener = Some(next.start().await?),
+            }
+        } else {
+            self.listener = None;
+        }
+        self.engine = engine;
+        Ok(())
+    }
+
+    fn proxies(&self) -> Value {
+        let Some(engine) = &self.engine else {
+            return json!({"proxies":{}, "all":[]});
+        };
+        let proxies = engine.proxies();
+        let all = proxies.as_object().unwrap().keys().collect::<Vec<_>>();
+        json!({"proxies":proxies, "all":all})
+    }
+}
+
 pub struct Service {
     root: PathBuf,
     port: u16,
-    core: Core,
     client: Engine,
-    data: Mutex<Profiles>,
+    state: Mutex<State>,
     dav_client: reqwest::Client,
     dav_lock: Mutex<()>,
     updates: watch::Sender<Value>,
@@ -44,14 +75,29 @@ impl Service {
 
     pub async fn open(root: PathBuf, port: u16) -> Result<Arc<Self>> {
         let data = Profiles::load(&root.join("profiles.json"))?;
-        let (tx, _) = mpsc::channel(1);
-        let core = Core::new(tx);
-        let service = Arc::new(Self {
+        let engine = data.engine(port).await?;
+        let mut state = State {
+            data,
+            engine,
+            listener: None,
+        };
+        if state.data.running {
+            match state.activate(state.engine.clone(), true).await {
+                Ok(()) => state.data.started = Some(now()),
+                Err(_) => {
+                    eprintln!(
+                        "Could not restore the proxy listener. Check the proxy port and start it from the panel."
+                    );
+                    state.data.running = false;
+                }
+            }
+        }
+        let updates = watch::channel(state.data.snapshot()).0;
+        Ok(Arc::new(Self {
             root,
             port,
-            core,
             client: Engine::from_yaml("rules: ['MATCH,DIRECT']")?,
-            data: Mutex::new(data),
+            state: Mutex::new(state),
             dav_client: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .no_proxy()
@@ -59,52 +105,9 @@ impl Service {
                 .timeout(Duration::from_secs(20))
                 .build()?,
             dav_lock: Mutex::new(()),
-            updates: watch::channel(Value::Null).0,
+            updates,
             traffic: broadcast::channel(2).0,
-        });
-        {
-            let mut data = service.data.lock().await;
-            service.apply(&data).await?;
-            if data.running {
-                match service.running(true).await {
-                    Ok(()) => data.started = Some(now()),
-                    Err(_) => {
-                        eprintln!(
-                            "Could not restore the proxy listener. Check the proxy port and start it from the panel."
-                        );
-                        data.running = false;
-                    }
-                }
-            }
-            service.updates.send_replace(data.snapshot());
-        }
-        Ok(service)
-    }
-
-    async fn apply(&self, data: &Profiles) -> Result<()> {
-        if data.active.is_none() {
-            self.core.call("shutdown", &Value::Null).await?;
-        }
-        self.core
-            .call("initClash", &json!({"home-dir":self.root}))
-            .await?;
-        if let Some(id) = &data.active {
-            let profile = data.get(id)?;
-            self.core
-                .configure(profile.config(&data.mode, self.port), &profile.picks)
-                .await?;
-        }
-        Ok(())
-    }
-
-    async fn running(&self, enabled: bool) -> Result<()> {
-        let method = if enabled {
-            "startListener"
-        } else {
-            "stopListener"
-        };
-        self.core.call(method, &Value::Null).await?;
-        Ok(())
+        }))
     }
 
     pub async fn call(&self, method: &str, args: &Value) -> Result<Value> {
@@ -114,7 +117,7 @@ impl Service {
             | "panel.backupSubscriptions"
             | "panel.restoreSubscriptions" => return self.webdav(method, args).await,
             "panel.getStartTime" => return Ok(self.updates.borrow()["startedAt"].clone()),
-            "getProxies" => return self.core.call(method, args).await,
+            "getProxies" => return Ok(self.state.lock().await.proxies()),
             _ => {}
         }
 
@@ -125,7 +128,7 @@ impl Service {
                 None,
             )),
             "panel.updateSubscription" => {
-                let profile = self.data.lock().await.get(string(args)?)?.clone();
+                let profile = self.state.lock().await.data.get(string(args)?)?.clone();
                 Some((
                     profile.url.clone(),
                     profile.label.clone(),
@@ -140,7 +143,8 @@ impl Service {
                 Profile::download(&self.client, &url, &label),
             )
             .await??;
-            let mut current = self.data.lock().await;
+            let mut state = self.state.lock().await;
+            let current = &state.data;
             let mut next = current.clone();
             if let Some(revision) = revision {
                 let previous = next
@@ -159,10 +163,11 @@ impl Service {
                 || args
                     .as_str()
                     .is_some_and(|id| Some(id) == next.active.as_deref());
-            self.commit(&mut current, next, reload, None).await?;
+            self.commit(&mut state, next, reload, None).await?;
             return Ok(json!(true));
         }
-        let mut current = self.data.lock().await;
+        let mut state = self.state.lock().await;
+        let current = &state.data;
         let mut next = current.clone();
         let mut selection = None;
         let reload = match method {
@@ -190,7 +195,7 @@ impl Service {
                     .find(|p| p.id == id)
                     .context("unknown profile")?;
                 profile.picks[group] = json!(proxy);
-                selection = Some(json!({"group-name":group, "proxy-name":proxy}));
+                selection = Some((group, proxy));
                 false
             }
             "panel.setMode" => {
@@ -210,50 +215,66 @@ impl Service {
             "panel.applyProfile" | "panel.restartCore" => true,
             _ => bail!("not_implemented"),
         };
-        self.commit(&mut current, next, reload, selection).await?;
+        self.commit(&mut state, next, reload, selection).await?;
         Ok(json!(true))
     }
 
     async fn commit(
         &self,
-        current: &mut Profiles,
+        state: &mut State,
         mut next: Profiles,
         reload: bool,
-        selection: Option<Value>,
+        selection: Option<(&str, &str)>,
     ) -> Result<()> {
-        if next.running != current.running {
+        let toggle = next.running != state.data.running;
+        if toggle {
             next.started = next.running.then(now);
         }
         let staged = next.stage(self.root.clone()).await?;
-        if reload {
-            self.apply(&next).await?;
-        } else if let Some(args) = selection {
-            let result = self.core.call("changeProxy", &args).await?;
-            ensure!(result["message"] == "", "invalid selection");
-        } else if next.running != current.running {
-            self.running(next.running).await?;
+        let previous = state.engine.clone();
+        if reload || toggle {
+            let engine = if reload {
+                next.engine(self.port).await?
+            } else {
+                previous.clone()
+            };
+            state.activate(engine, next.running).await?;
+        } else if let Some((group, proxy)) = selection {
+            state
+                .engine
+                .as_ref()
+                .context("missing active profile")?
+                .select(group, proxy)?;
         }
         if let Err(error) = staged.persist(self.root.join("profiles.json")) {
-            self.apply(current).await?;
-            self.running(current.running).await?;
+            if reload || toggle {
+                state.activate(previous, state.data.running).await?;
+            } else if selection.is_some() {
+                let engine = state.data.engine(self.port).await?;
+                state.activate(engine, state.data.running).await?;
+            }
             return Err(error.error.into());
         }
-        *current = next;
-        self.updates.send_replace(current.snapshot());
+        state.data = next;
+        self.updates.send_replace(state.data.snapshot());
         Ok(())
     }
 
     pub async fn sample(&self) {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            if self.traffic.receiver_count() != 0
-                && self.data.lock().await.running
-                && let Ok(stats) = self
-                    .core
-                    .call("getTrafficSnapshot", &Value::Bool(false))
-                    .await
+            if self.traffic.receiver_count() == 0 {
+                continue;
+            }
+            let state = self.state.lock().await;
+            if state.listener.is_some()
+                && let Some(engine) = &state.engine
             {
-                let _ = self.traffic.send(stats);
+                let counters = engine.traffic();
+                let _ = self.traffic.send(json!({
+                    "rate":{"up":counters["up"], "down":counters["down"]},
+                    "total":{"up":counters["upTotal"], "down":counters["downTotal"]}
+                }));
             }
         }
     }
@@ -261,9 +282,10 @@ impl Service {
     pub async fn refresh(&self) {
         loop {
             let due: Vec<_> = self
-                .data
+                .state
                 .lock()
                 .await
+                .data
                 .profiles
                 .iter()
                 .filter(|p| now().saturating_sub(p.updated) >= 24 * 3600 * 1000)

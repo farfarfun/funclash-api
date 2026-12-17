@@ -25,7 +25,7 @@ impl Profile {
         json!({"id": self.id, "label":self.label, "updated":self.updated, "picks": self.picks})
     }
 
-    pub fn config(&self, mode: &str, port: u16) -> Value {
+    fn config(&self, mode: &str, port: u16) -> Value {
         let names: Vec<_> = self
             .nodes
             .as_array()
@@ -115,6 +115,26 @@ pub(super) struct Profiles {
 }
 
 impl Profiles {
+    pub async fn engine(&self, port: u16) -> Result<Option<Engine>> {
+        let Some(id) = self.active.as_deref() else {
+            return Ok(None);
+        };
+        let profile = self.get(id)?.clone();
+        let mode = self.mode.clone();
+        tokio::task::spawn_blocking(move || {
+            let config = profile.config(&mode, port);
+            let engine = Engine::from_yaml(&serde_json::to_string(&config)?)?;
+            if let Some(picks) = profile.picks.as_object() {
+                for (group, member) in picks {
+                    // Subscription refreshes can remove the previously selected node.
+                    let _ = engine.select(group, string(member)?);
+                }
+            }
+            Ok(Some(engine))
+        })
+        .await?
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         if path.try_exists()? {
             return Ok(serde_json::from_reader(fs::File::open(path)?)?);

@@ -26,3 +26,7 @@ An explicit upload replaces `FunClash/subscriptions-v1.json` under that director
 ```
 
 Pulls add missing URLs and ignore duplicates. All new subscriptions must download and validate before any are saved. The first profile becomes active on an empty service. No existing profiles, selections or listener settings are overwritten. Automatic pulls are off by default and run on startup and every 15 minutes when enabled. There is no automatic upload. The manifest is limited to 2 MiB and 128 entries. A pull allows 120 seconds and 32 MiB of new profile data.
+
+## Standalone service and license
+
+The API and its service package use the [MIT License](LICENSE) in this revision. Prior releases retain their original licensing. The service uses the FunRoute Rust library directly. It owns each active engine and listener and does not require Flutter, the native client bridge or a client checkout. The optional Web panel has its own license.

@@ -2,10 +2,10 @@
 name = "funclash-service"
 version.workspace = true
 edition = "2024"
+license.workspace = true
 publish = false
 
 [dependencies]
-funclash-core = { path = "../../funclash/core" }
 funroute = { path = "../../funroute" }
 anyhow = "1"
 http = "1"

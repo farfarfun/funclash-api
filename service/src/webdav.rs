@@ -176,7 +176,7 @@ impl Service {
             let Ok(_operation) = self.dav_lock.try_lock() else {
                 continue;
             };
-            let settings = self.data.lock().await.webdav.clone();
+            let settings = self.state.lock().await.data.webdav.clone();
             if let Some(dav) = settings.filter(|d| d.auto)
                 && self.restore_subscriptions(&dav).await.is_err()
             {
@@ -190,7 +190,7 @@ impl Service {
             .dav_lock
             .try_lock()
             .context("WebDAV operation in progress")?;
-        let settings = self.data.lock().await.webdav.clone();
+        let settings = self.state.lock().await.data.webdav.clone();
         let settings = match method {
             "panel.setWebDav" if args.is_null() => None,
             "panel.setWebDav" => {
@@ -209,7 +209,7 @@ impl Service {
             }
             "panel.backupSubscriptions" => {
                 let dav = settings.context("WebDAV not configured")?;
-                let profiles = self.data.lock().await.profiles.clone();
+                let profiles = self.state.lock().await.data.profiles.clone();
                 dav.upload(&self.dav_client, &profiles).await?;
                 return Ok(json!(profiles.len()));
             }
@@ -219,19 +219,20 @@ impl Service {
             }
             _ => bail!("not_implemented"),
         };
-        let mut data = self.data.lock().await;
-        let mut next = data.clone();
+        let mut state = self.state.lock().await;
+        let mut next = state.data.clone();
         next.webdav = settings;
-        self.commit(&mut data, next, false, None).await?;
+        self.commit(&mut state, next, false, None).await?;
         Ok(json!(true))
     }
 
     async fn fetch_subscriptions(&self, dav: &WebDav) -> Result<Vec<Profile>> {
         let sources = dav.download(&self.dav_client).await?;
         let mut known: HashSet<_> = self
-            .data
+            .state
             .lock()
             .await
+            .data
             .profiles
             .iter()
             .map(|p| p.url.clone())
@@ -256,7 +257,8 @@ impl Service {
             .await
             .context("WebDAV timeout")
             .and_then(|r| r);
-        let mut data = self.data.lock().await;
+        let mut state = self.state.lock().await;
+        let data = &mut state.data;
         if matches!(&result, Ok(profiles) if profiles.is_empty())
             && let Some(settings) = data.webdav.as_mut()
             && !settings.failed
@@ -272,7 +274,7 @@ impl Service {
             Ok(profiles) => profiles,
             Err(error) => {
                 if !data.webdav.as_ref().is_some_and(|d| d.failed) {
-                    self.commit(&mut data, next, false, None).await?;
+                    self.commit(&mut state, next, false, None).await?;
                 }
                 return Err(error);
             }
@@ -286,7 +288,7 @@ impl Service {
         }
         let reload = next.active != data.active;
         let added = next.profiles.len() - before;
-        self.commit(&mut data, next, reload, None).await?;
+        self.commit(&mut state, next, reload, None).await?;
         Ok(json!(added))
     }
 }
