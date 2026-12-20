@@ -18,6 +18,22 @@ Each link grants control of the service, including subscriptions and backups. Gi
 
 `panel.editSubscription` takes an `id`, a non-empty `label`, an optional replacement `url` and `settings` with `airportUrl` (public HTTP/S website), `autoUpdate` (boolean) and `intervalMinutes` (positive integer, default 1440). Omit the URL to keep the subscription credential private. Profile summaries include the settings. A failed replacement preserves the saved subscription.
 
+### Routing, DNS and added rules
+
+The service keeps subscription groups, rules, sub-rules, hosts, DNS settings and inline or HTTP(S) providers. Listener ports, DNS listeners, LAN access and TUN remain under host control. An invalid profile or a file provider aborts the import. Refresh older subscriptions to populate their routing data. Subscriptions without groups get a default `Proxy` selector containing both top-level nodes and proxy providers. The `all` field in `getProxies` lists only groups in configuration order, including `GLOBAL`.
+
+HTTP(S) proxy providers accept FunRoute subscription data. Rule providers accept YAML, text and MRS. The service downloads them on import and subscription refresh, ignores cache paths, and saves validated snapshots in the encrypted profile store for offline use. A failed refresh leaves the previous profile intact.
+
+When `supportsProviders` and the profile’s `hasProviders` are true, pass the profile ID string to `panel.getProviders`. Each row contains the provider name, type, payload count and last update time in milliseconds. Pass `{"profileId":"1","type":"Proxy","name":"Office","updated":1700000000000}` to `panel.updateProvider`. Rule providers use type `Rule`. Stale updates fail. The panel never receives download URLs or headers. Refresh existing subscriptions once to enable this feature.
+
+The service checks positive provider intervals in seconds on its one-minute refresh loop when automatic subscription updates are enabled. Manual refresh works independently and leaves the subscription timestamp unchanged.
+
+Each subscription allows 64 remote providers, up to 8 MiB per download and 32 MiB total counting the larger of download and serialized payload for each provider. Downloads use DIRECT. Only User-Agent, Accept and Authorization headers are supported and they are dropped on cross-origin redirects. Private addresses are blocked except for an IP literal matching the subscription origin exactly.
+
+When `supportsDnsOverrides` is true, `panel.getDnsOverrides` takes a profile ID string and returns the saved overrides and their revision. It excludes DNS settings supplied by the subscription. Call `panel.setDnsOverrides` with `{"profileId":"1","revision":0,"dns":{"ipv6":true}}` to replace the overrides. An empty DNS object restores subscription defaults. The service rejects stale revisions, listener changes and unsupported fields. DNS revisions are independent of added rules. These settings stay on the device.
+
+When the service snapshot advertises `supportsAddedRules`, call `panel.getAddedRules` with a profile ID string. It returns `{"revision":0,"rules":[]}` for a new profile. Replace that ordered list with `panel.setAddedRules` using `{"profileId":"1","revision":0,"rules":["DOMAIN,example.org,MATCH"]}`. Success returns true and increments the revision. Reload after a conflict. A list can contain up to 1024 single-line entries totaling 128 KiB. Added rules precede subscription rules and a MATCH target follows the last subscription MATCH rule. These edits stay on the device across refreshes and are excluded from WebDAV.
+
 ## Shared subscriptions over WebDAV
 
 The service advertises `webDav` in the welcome and subsequent service snapshots. It contains `configured` and, when configured, `auto`, `lastSync` (last successful pull in Unix milliseconds or null) and `failed` (last pull failed). Unchanged checks update the timestamp in memory. Credentials and subscription URLs stay out of snapshots.

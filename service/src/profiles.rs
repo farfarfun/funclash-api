@@ -4,6 +4,9 @@ use std::io::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
 
+mod config;
+mod providers;
+
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub(super) struct Settings {
@@ -52,7 +55,19 @@ pub(super) struct Profile {
     #[serde(default)]
     quota: Option<Value>,
     nodes: Arc<Value>,
+    #[serde(default)]
+    routing: Arc<Value>,
+    #[serde(default)]
+    sources: Arc<Vec<providers::Source>>,
     pub picks: Value,
+    #[serde(default)]
+    added_rules: Arc<Vec<String>>,
+    #[serde(default)]
+    rule_revision: u64,
+    #[serde(default)]
+    dns: Arc<serde_json::Map<String, Value>>,
+    #[serde(default)]
+    dns_revision: u64,
 }
 
 pub(super) fn now() -> u64 {
@@ -63,24 +78,21 @@ pub(super) fn now() -> u64 {
 }
 
 impl Profile {
-    pub fn summary(&self) -> Value {
-        json!({"id": self.id, "settings":self.settings, "label":self.label, "updated":self.updated, "quota":self.quota, "picks": self.picks})
+    pub fn same_routing(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.routing, &other.routing)
     }
 
-    fn config(&self, mode: &str, port: u16) -> Value {
-        let names: Vec<_> = self
-            .nodes
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|p| &p["name"])
-            .collect();
-        json!({
-            "mixed-port": port, "bind-address": "127.0.0.1", "allow-lan": false,
-            "mode": mode, "proxies": self.nodes,
-            "proxy-groups":[{"type":"select","name":"Proxy","proxies":names}],
-            "rules":["MATCH,Proxy"]
-        })
+    pub fn summary(&self) -> Value {
+        json!({"id": self.id, "settings":self.settings, "label":self.label, "updated":self.updated, "quota":self.quota, "picks": self.picks, "hasProviders":!self.sources.is_empty()})
+    }
+
+    pub fn retain_edits(&mut self, previous: &Self) {
+        self.id = previous.id.clone();
+        self.picks = previous.picks.clone();
+        self.added_rules = previous.added_rules.clone();
+        self.rule_revision = previous.rule_revision;
+        self.dns = previous.dns.clone();
+        self.dns_revision = previous.dns_revision;
     }
 
     pub async fn download(client: &Engine, source: &str, label: &str) -> Result<Self> {
@@ -88,7 +100,8 @@ impl Profile {
             source.len() <= 8192 && label.len() <= 256,
             "invalid subscription"
         );
-        let mut url = Url::parse(source)?;
+        let origin = Url::parse(source)?;
+        let mut url = origin.clone();
         let host = url.host_str().context("missing host")?.to_owned();
         for _ in 0..5 {
             ensure!(
@@ -135,24 +148,12 @@ impl Profile {
                     }
                     Some(quota)
                 });
-            let nodes = tokio::task::spawn_blocking(move || -> Result<Value> {
-                let mut nodes = Engine::subscription(std::str::from_utf8(response.body())?)?;
-                ensure!(
-                    !nodes.is_empty() && nodes.len() <= 10000,
-                    "invalid node count"
-                );
-                for node in &mut nodes {
-                    if matches!(
-                        node.get("type").and_then(Value::as_str),
-                        Some("hysteria" | "hysteria2")
-                    ) && let Some(ports) = node.remove("mport").filter(|v| !v.is_null())
-                    {
-                        node.entry("ports").or_insert(ports);
-                    }
-                }
-                Ok(json!(nodes))
+            let (nodes, mut routing) = tokio::task::spawn_blocking(move || {
+                Self::decode(std::str::from_utf8(response.body())?)
             })
             .await??;
+            let sources = providers::resolve(&mut routing, &origin).await?;
+            Self::validate(&nodes, &mut routing)?;
             return Ok(Self {
                 id: String::new(),
                 settings: Settings::default(),
@@ -165,7 +166,13 @@ impl Profile {
                 updated: now(),
                 quota,
                 nodes: Arc::new(nodes),
+                routing: Arc::new(routing),
+                sources: Arc::new(sources),
                 picks: json!({}),
+                added_rules: Arc::default(),
+                rule_revision: 0,
+                dns: Arc::default(),
+                dns_revision: 0,
             });
         }
         bail!("too many redirects")
@@ -188,26 +195,43 @@ impl Profiles {
         let Some(id) = self.active.as_deref() else {
             return Ok(None);
         };
-        let profile = self.get(id)?.clone();
-        let mode = self.mode.clone();
-        tokio::task::spawn_blocking(move || {
-            let config = profile.config(&mode, port);
-            #[cfg(target_os = "android")]
-            let config = {
-                let mut value = config;
-                value["tun"] = json!({"enable":true,"stack":"mips","auto-route":true,"mtu":1400});
-                value
-            };
-            let engine = Engine::from_yaml(&serde_json::to_string(&config)?)?;
-            if let Some(picks) = profile.picks.as_object() {
-                for (group, member) in picks {
-                    // Subscription refreshes can remove the previously selected node.
-                    let _ = engine.select(group, string(member)?);
+        Ok(Some(self.get(id)?.engine(&self.mode, port).await?))
+    }
+
+    pub async fn prepare(
+        &mut self,
+        current: &Self,
+        port: u16,
+        reload: bool,
+    ) -> Result<Option<Engine>> {
+        let mut active = None;
+        let previous: std::collections::HashMap<_, _> =
+            current.profiles.iter().map(|p| (&p.id, p)).collect();
+        for profile in &mut self.profiles {
+            let selected = Some(&profile.id) == self.active.as_ref();
+            let changed = match previous.get(&profile.id) {
+                Some(old) => {
+                    !Arc::ptr_eq(&old.nodes, &profile.nodes)
+                        || !Arc::ptr_eq(&old.routing, &profile.routing)
+                        || old.rule_revision != profile.rule_revision
+                        || old.dns_revision != profile.dns_revision
                 }
+                None => true,
+            };
+            if !(changed || selected && reload) {
+                continue;
             }
-            Ok(Some(engine))
-        })
-        .await?
+            let engine = profile.engine(&self.mode, port).await?;
+            if let Some(picks) = profile.picks.as_object_mut() {
+                picks.retain(|group, member| {
+                    engine.selected(group).is_some_and(|name| member == &name)
+                });
+            }
+            if selected {
+                active = Some(engine);
+            }
+        }
+        Ok(active)
     }
 
     pub async fn load(root: &Path, key: vault::Key) -> Result<Self> {
@@ -264,12 +288,19 @@ impl Profiles {
             .webdav
             .as_ref()
             .map_or_else(|| json!({"configured":false}), webdav::WebDav::summary);
-        json!({"webDav":webdav, "profiles":profiles, "active":self.active, "mode":self.mode, "startedAt":self.started})
+        json!({"supportsProviders":true,"supportsDnsOverrides":true,"supportsAddedRules":true,"webDav":webdav, "profiles":profiles, "active":self.active, "mode":self.mode, "startedAt":self.started})
     }
 
     pub fn get(&self, id: &str) -> Result<&Profile> {
         self.profiles
             .iter()
+            .find(|p| p.id == id)
+            .context("unknown profile")
+    }
+
+    pub fn get_mut(&mut self, id: &str) -> Result<&mut Profile> {
+        self.profiles
+            .iter_mut()
             .find(|p| p.id == id)
             .context("unknown profile")
     }
@@ -289,3 +320,6 @@ impl Profiles {
         .await?
     }
 }
+
+#[cfg(test)]
+mod tests;

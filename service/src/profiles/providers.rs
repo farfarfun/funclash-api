@@ -1,0 +1,393 @@
+use super::*;
+use reqwest::{Client, header, redirect};
+use std::net::IpAddr;
+use url::Host;
+
+const MAX_BODY: usize = 8 << 20;
+
+fn public(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v) => {
+            !matches!(
+                v.octets(),
+                [0 | 10 | 127 | 224.., ..]
+                    | [100, 64..=127, ..]
+                    | [169, 254, ..]
+                    | [172, 16..=31, ..]
+                    | [192, 0, 0, _]
+                    | [192, 88, 99, _]
+                    | [192, 168, ..]
+                    | [198, 18 | 19, ..]
+            ) && !v.is_documentation()
+        }
+        IpAddr::V6(v) => {
+            matches!(v.segments()[0], 0x2000..=0x3fff)
+                && !matches!(
+                    v.segments(),
+                    [0x2001, 0..=0x1ff | 0xdb8, ..] | [0x2002 | 0x3fff, ..]
+                )
+        }
+    }
+}
+
+async fn client(url: &Url, origin: &Url) -> Result<Client> {
+    ensure!(
+        url.as_str().len() <= 8192
+            && matches!(url.scheme(), "http" | "https")
+            && url.username().is_empty()
+            && url.password().is_none(),
+        "invalid provider URL"
+    );
+    let mut builder = Client::builder()
+        .no_proxy()
+        .redirect(redirect::Policy::none())
+        .timeout(Duration::from_secs(15))
+        .user_agent("Clash.Meta/FunClash");
+    let host = url.host().context("missing provider host")?;
+    match host {
+        Host::Domain(name) => {
+            let port = url.port_or_known_default().context("missing port")?;
+            let addresses: Vec<_> = tokio::net::lookup_host((name, port)).await?.collect();
+            ensure!(
+                !addresses.is_empty() && addresses.iter().all(|a| public(a.ip())),
+                "private provider address"
+            );
+            // Pin the checked answers across connection attempts.
+            builder = builder.resolve_to_addrs(name, &addresses);
+        }
+        _ if url.origin() == origin.origin() => {}
+        Host::Ipv4(v) => ensure!(public(v.into()), "private provider address"),
+        Host::Ipv6(v) => ensure!(public(v.into()), "private provider address"),
+    }
+    Ok(builder.build()?)
+}
+
+async fn download(origin: &Url, provider: &Value, limit: usize) -> Result<Vec<u8>> {
+    let mut url = Url::parse(string(&provider["url"])?)?;
+    let mut headers = header::HeaderMap::new();
+    if !provider["header"].is_null() {
+        for (name, values) in provider["header"]
+            .as_object()
+            .context("invalid provider headers")?
+        {
+            let name = header::HeaderName::from_bytes(name.as_bytes())?;
+            ensure!(
+                matches!(
+                    name,
+                    header::USER_AGENT | header::AUTHORIZATION | header::ACCEPT
+                ),
+                "unsupported provider header"
+            );
+            for value in values.as_array().context("invalid header values")? {
+                headers.append(&name, header::HeaderValue::from_str(string(value)?)?);
+            }
+        }
+    }
+    for _ in 0..5 {
+        let mut response = client(&url, origin)
+            .await?
+            .get(url.clone())
+            .headers(headers.clone())
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
+        if response.status().is_redirection() {
+            let next = url.join(
+                response
+                    .headers()
+                    .get(header::LOCATION)
+                    .context("missing redirect")?
+                    .to_str()?,
+            )?;
+            ensure!(
+                url.scheme() != "https" || next.scheme() == "https",
+                "insecure provider redirect"
+            );
+            if next.origin() != url.origin() {
+                headers.clear();
+            }
+            url = next;
+            continue;
+        }
+        ensure!(response.status().is_success(), "provider download failed");
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(reqwest::Error::without_url)?
+        {
+            ensure!(body.len() + chunk.len() <= limit, "provider too large");
+            body.extend_from_slice(&chunk);
+        }
+        ensure!(!body.is_empty(), "empty provider");
+        return Ok(body);
+    }
+    bail!("too many provider redirects")
+}
+
+#[derive(Deserialize)]
+struct Rules {
+    #[serde(alias = "rules")]
+    payload: Vec<String>,
+}
+
+fn payload(proxy: bool, behavior: &str, format: &str, mut bytes: Vec<u8>) -> Result<Value> {
+    if proxy {
+        let nodes = Engine::subscription(std::str::from_utf8(&bytes)?)?;
+        ensure!(
+            (1..=10000).contains(&nodes.len()),
+            "invalid provider node count"
+        );
+        return Ok(serde_json::to_value(nodes)?);
+    }
+    let rules = match format {
+        "yaml" => {
+            serde_saphyr::from_str::<Rules>(std::str::from_utf8(&bytes)?)
+                .map_err(|_| anyhow::anyhow!("invalid rule provider"))?
+                .payload
+        }
+        "text" | "mrs" => {
+            if format == "mrs" {
+                bytes = funroute::convert_ruleset(behavior, "mrs", &bytes)?;
+                ensure!(bytes.len() <= MAX_BODY, "expanded provider too large");
+            }
+            std::str::from_utf8(&bytes)?
+                .lines()
+                .map(str::trim)
+                .filter(|line| {
+                    !line.is_empty() && !line.starts_with('#') && !line.starts_with("//")
+                })
+                .map(str::to_owned)
+                .collect()
+        }
+        _ => bail!("unknown provider format"),
+    };
+    ensure!(!rules.is_empty(), "empty rule provider");
+    Ok(serde_json::to_value(rules)?)
+}
+
+const TOTAL: usize = 32 << 20;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct Source {
+    name: String,
+    kind: String,
+    options: Value,
+    updated: u64,
+    size: usize,
+    interval: u32,
+}
+
+impl Source {
+    fn key(&self) -> &'static str {
+        if self.kind == "Proxy" {
+            "proxy-providers"
+        } else {
+            "rule-providers"
+        }
+    }
+
+    async fn fetch(&self, origin: &Url, remaining: usize) -> Result<(Value, usize)> {
+        let provider = &self.options;
+        ensure!(
+            provider["proxy"].is_null() || provider["proxy"] == "" || provider["proxy"] == "DIRECT",
+            "unsupported provider proxy"
+        );
+        let size = provider
+            .get("size-limit")
+            .map(|v| v.as_u64().context("invalid size limit"))
+            .transpose()?
+            .unwrap_or(0);
+        let limit = if size == 0 {
+            MAX_BODY
+        } else {
+            size.min(MAX_BODY as u64) as usize
+        };
+        let proxy = self.kind == "Proxy";
+        let behavior = provider["behavior"].as_str().unwrap_or_default().to_owned();
+        let format = provider
+            .get("format")
+            .map(string)
+            .transpose()?
+            .unwrap_or("yaml")
+            .to_owned();
+        ensure!(!proxy || format == "yaml", "unsupported proxy format");
+        let bytes = download(origin, provider, remaining.min(limit)).await?;
+        let downloaded = bytes.len();
+        let (data, size) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let data = payload(proxy, &behavior, &format, bytes)?;
+            let size = serde_json::to_vec(&data)?.len();
+            Ok((data, size))
+        })
+        .await??;
+
+        ensure!(size <= remaining, "providers too large");
+        Ok((data, downloaded.max(size)))
+    }
+}
+
+pub(super) async fn resolve(config: &mut Value, origin: &Url) -> Result<Vec<Source>> {
+    let mut remaining = TOTAL;
+    let mut sources = Vec::new();
+    for (key, kind) in [("proxy-providers", "Proxy"), ("rule-providers", "Rule")] {
+        let Some(providers) = config.get_mut(key).and_then(Value::as_object_mut) else {
+            continue;
+        };
+        for (name, provider) in providers {
+            if provider["type"] != "http" {
+                continue;
+            }
+            ensure!(
+                sources.len() < 64 && remaining > 0,
+                "provider limit reached"
+            );
+            let interval = provider
+                .get("interval")
+                .map(|v| serde_json::from_value(v.clone()))
+                .transpose()?
+                .unwrap_or(0);
+            let mut options = json!({"behavior":provider["behavior"]});
+            let fields = provider.as_object_mut().context("invalid provider")?;
+            fields.remove("path");
+            fields.remove("interval");
+            for field in ["url", "proxy", "header", "size-limit", "format"] {
+                if let Some(value) = fields.remove(field) {
+                    options[field] = value;
+                }
+            }
+            let mut source = Source {
+                name: name.clone(),
+                kind: kind.into(),
+                options,
+                updated: 0,
+                size: 0,
+                interval,
+            };
+            let (data, size) = source.fetch(origin, remaining).await?;
+            source.size = size;
+            source.updated = now();
+            remaining -= size;
+            sources.push(source);
+            provider["type"] = json!("inline");
+            provider["payload"] = data;
+        }
+    }
+    Ok(sources)
+}
+
+impl Profile {
+    pub fn providers(&self) -> Value {
+        Value::Array(
+            self.sources
+                .iter()
+                .map(|s| {
+                    let count = self.routing[s.key()][&s.name]["payload"]
+                        .as_array()
+                        .map_or(0, Vec::len);
+                    json!({"name":s.name,"type":s.kind,"count":count,"updated":s.updated})
+                })
+                .collect(),
+        )
+    }
+
+    pub fn due_providers(&self, time: u64) -> Vec<Value> {
+        self.sources
+            .iter()
+            .filter(|s| {
+                s.interval > 0 && time.saturating_sub(s.updated) >= u64::from(s.interval) * 1000
+            })
+            .map(|s| json!({"profileId": self.id,"name":s.name,"type":s.kind,"updated":s.updated}))
+            .collect()
+    }
+
+    pub async fn refresh_provider(&mut self, args: &Value) -> Result<()> {
+        let index = self
+            .sources
+            .iter()
+            .position(|s| args["name"] == s.name && args["type"] == s.kind)
+            .context("unknown provider")?;
+        let source = &self.sources[index];
+        ensure!(
+            args["updated"].as_u64() == Some(source.updated),
+            "stale provider"
+        );
+        let mut remaining = TOTAL;
+        for (i, other) in self.sources.iter().enumerate() {
+            if i != index {
+                remaining = remaining
+                    .checked_sub(other.size)
+                    .context("providers too large")?;
+            }
+        }
+        let (payload, size) = source.fetch(&Url::parse(&self.url)?, remaining).await?;
+        let key = source.key();
+        let name = source.name.clone();
+        let routing = self.routing.clone();
+        self.routing = tokio::task::spawn_blocking(move || {
+            let mut config = (*routing).clone();
+            config[key][name]["payload"] = payload;
+            Arc::new(config)
+        })
+        .await?;
+        let source = &mut Arc::make_mut(&mut self.sources)[index];
+        source.updated = now().max(source.updated + 1);
+        source.size = size;
+        Ok(())
+    }
+
+    pub fn apply_provider(&mut self, refreshed: Self) -> Result<()> {
+        ensure!(
+            self.updated == refreshed.updated && self.url == refreshed.url,
+            "stale profile"
+        );
+        self.routing = refreshed.routing;
+        self.sources = refreshed.sources;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rule_formats() -> Result<()> {
+        let mrs = funroute::convert_ruleset("domain", "text", b"example.org")?;
+        for (format, bytes) in [("mrs", mrs), ("yaml", b"payload: [example.org]".to_vec())] {
+            assert_eq!(
+                payload(false, "domain", format, bytes)?,
+                json!(["example.org"])
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reject_private_targets_and_redirects() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let origin = Url::parse("https://example.org/sub")?;
+        for url in [
+            "file:///etc/hosts",
+            "http://user@1.1.1.1",
+            "http://[::ffff:127.0.0.1]",
+            "http://169.254.169.254",
+            "http://[fc00::1]",
+            "http://192.168.1.1",
+        ] {
+            assert!(client(&Url::parse(url)?, &origin).await.is_err());
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = Url::parse(&format!("http://{}", listener.local_addr()?))?;
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await?;
+            assert!(socket.read(&mut [0; 4096]).await? > 0);
+            socket.write_all(b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/\r\nContent-Length: 0\r\n\r\n").await
+        });
+        let error = download(&url, &json!({"url":url.as_str()}), 1024)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "private provider address");
+        server.await??;
+        Ok(())
+    }
+}

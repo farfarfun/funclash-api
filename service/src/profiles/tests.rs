@@ -1,0 +1,387 @@
+use super::*;
+
+const YAML: &str = r#"
+mixed-port: 1
+allow-lan: true
+external-controller: 0.0.0.0:9999
+tun: {enable: true}
+dns: {enable: true, listen: '0.0.0.0:53', nameserver: ['1.1.1.1']}
+proxies:
+  - {name: Tokyo, type: socks5, server: 127.0.0.1, port: 9020}
+  - {name: Paris, type: socks5, server: 127.0.0.1, port: 9021}
+proxy-groups:
+  - {name: Work, type: select, proxies: [Tokyo, Paris]}
+  - {name: Auto, type: url-test, proxies: [Paris, Tokyo]}
+  - {name: Backup, type: fallback, proxies: [Work, Auto]}
+rules: ['DOMAIN,例子.com,Work', 'MATCH,Backup']
+"#;
+
+fn profile(text: &str) -> Result<Profile> {
+    let (nodes, mut routing) = Profile::decode(text)?;
+    Profile::validate(&nodes, &mut routing)?;
+    Ok(serde_json::from_value(json!({
+        "id": "1", "label": "Test", "updated": 1, "url": "https://example.org/private",
+        "nodes": nodes, "routing": routing, "picks": {}
+    }))?)
+}
+
+#[test]
+fn routing_preserves_rules_without_opening_ports() -> Result<()> {
+    let profile = profile(YAML)?;
+    let config = profile.config("rule", 7890)?;
+    assert_eq!(config["mixed-port"], 7890);
+    assert_eq!(config["allow-lan"], false);
+    assert_eq!(config["bind-address"], "127.0.0.1");
+    assert!(config.get("tun").is_none());
+    assert!(config.get("external-controller").is_none());
+    assert!(config["dns"].get("listen").is_none());
+    assert_eq!(config["dns"]["nameserver"], json!(["1.1.1.1"]));
+    assert_eq!(
+        config["rules"],
+        json!(["DOMAIN,xn--fsqu00a.com,Work", "MATCH,Backup"])
+    );
+    assert!(profile.summary().get("routing").is_none());
+    assert!(
+        self::profile(&format!(
+            "{YAML}\nrule-providers: {{local: {{type: file, path: secret}}}}"
+        ))
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn legacy_and_link_subscriptions_keep_the_default_selector() -> Result<()> {
+    let mut old = serde_json::to_value(profile("socks5://127.0.0.1:9020#Local")?)?;
+    old.as_object_mut().unwrap().remove("routing");
+    let legacy: Profile = serde_json::from_value(old)?;
+    let config = legacy.config("global", 7890)?;
+    let engine = Engine::from_yaml(&config.to_string())?;
+    assert_eq!(legacy.proxies(&engine)["all"], json!(["GLOBAL", "Proxy"]));
+    assert_eq!(config["rules"], json!(["MATCH,Proxy"]));
+    assert_eq!(engine.selected("Proxy").as_deref(), Some("Local"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn validate_inactive_profiles_and_remove_stale_choices() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut current = Profiles::load(root.path(), [1; 32]).await?;
+    current.insert(profile(YAML)?)?;
+    let mut batch = current.clone();
+    for name in ["valid", "invalid"] {
+        let mut item = profile(YAML)?;
+        item.url = format!("https://example.org/{name}");
+        batch.insert(item)?;
+    }
+    let last = batch.profiles.last_mut().unwrap();
+    Arc::make_mut(&mut last.routing)["rules"] = json!(["MATCH,Missing"]);
+    assert!(batch.prepare(&current, 7890, false).await.is_err());
+    let mut refreshed = current.clone();
+    refreshed.profiles[0].picks = json!({"Work":"Missing","Auto":"Tokyo","Removed":"Paris"});
+    let engine = refreshed.prepare(&current, 7890, true).await?.unwrap();
+    assert_eq!(refreshed.profiles[0].picks, json!({"Auto":"Tokyo"}));
+    assert_eq!(engine.selected("Work").as_deref(), Some("Tokyo"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn inline_providers_supply_groups_and_rules() -> Result<()> {
+    let profile = profile(
+        r#"
+proxy-providers:
+  nodes:
+    type: inline
+    payload:
+      - {name: Office, type: socks5, server: 127.0.0.1, port: 9020}
+proxy-groups:
+  - {name: Team, type: select, use: [nodes]}
+rule-providers:
+  domains: {type: inline, behavior: domain, payload: [example.org]}
+rules: ['RULE-SET,domains,Team', 'MATCH,DIRECT']
+"#,
+    )?;
+    let engine = profile.engine("rule", 7890).await?;
+    assert_eq!(engine.selected("Team").as_deref(), Some("Office"));
+    Ok(())
+}
+
+async fn serve<const N: usize>(
+    responses: impl FnOnce(&str) -> [String; N],
+) -> Result<(String, tokio::task::JoinHandle<std::io::Result<()>>)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/sub", listener.local_addr()?);
+    let bodies = responses(&url);
+    let server = tokio::spawn(async move {
+        for body in bodies {
+            let (mut socket, _) = listener.accept().await?;
+            let mut request = [0; 4096];
+            assert!(socket.read(&mut request).await? > 0);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await?;
+        }
+        Ok::<_, std::io::Error>(())
+    });
+    Ok((url, server))
+}
+
+#[tokio::test]
+async fn picks_survive_restart_and_invalid_refresh() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let open = || {
+        Service::open(
+            root.path().to_owned(),
+            7890,
+            [7; 32],
+            #[cfg(target_os = "android")]
+            None,
+        )
+    };
+    let (url, server) = serve(|_| {
+        [
+            YAML.to_owned(),
+            YAML.to_owned(),
+            YAML.replace("MATCH,Backup", "MATCH,Missing"),
+        ]
+    })
+    .await?;
+    let service = open().await?;
+    service
+        .call("panel.importSubscription", &json!({"url":url}))
+        .await?;
+    let id = service.updates.borrow()["active"].clone();
+    let groups = service.call("getProxies", &Value::Null).await?;
+    assert_eq!(groups["all"], json!(["GLOBAL", "Work", "Auto", "Backup"]));
+    service
+        .call(
+            "panel.selectProxy",
+            &json!({"profileId":id,"group":"Work","proxy":"Paris"}),
+        )
+        .await?;
+    let edit = json!({"profileId":id, "revision":0, "rules":["DOMAIN,work.example,MATCH"]});
+    service.call("panel.setAddedRules", &edit).await?;
+    assert!(service.call("panel.setAddedRules", &edit).await.is_err());
+    let invalid = json!({"profileId":id, "revision":1, "rules":["DOMAIN,work.example,Missing"]});
+    assert!(service.call("panel.setAddedRules", &invalid).await.is_err());
+    let dns = json!({"profileId":id, "revision":0, "dns":{"ipv6":true,"nameserver":["9.9.9.9"]}});
+    service.call("panel.setDnsOverrides", &dns).await?;
+    assert!(service.call("panel.setDnsOverrides", &dns).await.is_err());
+    service.call("panel.updateSubscription", &id).await?;
+    let before = fs::read(root.path().join("profiles.enc"))?;
+    assert!(service.call("panel.updateSubscription", &id).await.is_err());
+    server.await??;
+    assert_eq!(
+        service.call("getProxies", &Value::Null).await?["proxies"]["Work"]["now"],
+        "Paris"
+    );
+    assert_eq!(fs::read(root.path().join("profiles.enc"))?, before);
+    drop(service);
+    let restored = open().await?;
+    assert_eq!(
+        restored.call("panel.getDnsOverrides", &id).await?,
+        json!({"revision":1,"dns":dns["dns"]})
+    );
+    assert_eq!(
+        restored.call("panel.getAddedRules", &id).await?,
+        json!({"revision":1, "rules":["DOMAIN,work.example,MATCH"]})
+    );
+    assert_eq!(
+        restored.call("getProxies", &Value::Null).await?["proxies"]["Work"]["now"],
+        "Paris"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn edits_are_ordered_versioned_and_survive_refresh() -> Result<()> {
+    let mut first = profile(YAML)?;
+    let edit = json!({"revision":0,"rules":["DOMAIN,local.test,DIRECT","IP-CIDR,192.0.2.0/24,MATCH,no-resolve"]});
+    first.set_rules(&edit)?;
+    assert!(first.set_rules(&edit).is_err());
+    let mut refreshed = profile(&YAML.replace("MATCH,Backup", "MATCH,Work"))?;
+    refreshed.retain_edits(&first);
+    assert_eq!(refreshed.rules()["revision"], 1);
+    let config = refreshed.config("rule", 7890)?;
+    assert_eq!(config["rules"][0], "DOMAIN,local.test,DIRECT");
+    assert_eq!(config["rules"][1], "IP-CIDR,192.0.2.0/24,Work,no-resolve");
+    assert_eq!(config["rules"][3], "MATCH,Work");
+    refreshed.engine("rule", 7890).await?;
+    Ok(())
+}
+
+#[test]
+fn dns_overrides_merge_and_clear_without_exposing_subscription_dns() -> Result<()> {
+    let mut profile = profile(YAML)?;
+    assert_eq!(profile.dns_overrides(), json!({"revision":0,"dns":{}}));
+    for dns in [
+        json!({"listen":"0.0.0.0:53"}),
+        json!({"listen-routing-mark":1}),
+        json!({"nameserver":false}),
+    ] {
+        assert!(profile.set_dns(&json!({"revision":0,"dns":dns})).is_err());
+    }
+    profile.set_dns(&json!({"revision":0,"dns":{"ipv6":true}}))?;
+    let config = profile.config("rule", 7890)?;
+    assert_eq!(config["dns"]["enable"], true);
+    assert_eq!(config["dns"]["ipv6"], true);
+    assert_eq!(config["dns"]["nameserver"], json!(["1.1.1.1"]));
+    profile.set_dns(&json!({"revision":1,"dns":{}}))?;
+    assert!(profile.config("rule", 7890)?["dns"].get("ipv6").is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn provider_snapshots_survive_failed_refresh_and_offline_restart() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let open = || {
+        Service::open(
+            root.path().to_owned(),
+            7890,
+            [9; 32],
+            #[cfg(target_os = "android")]
+            None,
+        )
+    };
+    let (url, server) = serve(|url| {
+        let sub = format!(
+            r#"
+proxy-providers:
+  nodes:
+    type: http
+    url: {url}/nodes
+    path: ../../ignored
+    interval: 60
+    override: {{additional-prefix: 'Test-'}}
+rule-providers:
+  list: {{type: http, url: {url}/rules, behavior: domain, format: text}}
+rules: ['RULE-SET,list,Proxy', 'MATCH,DIRECT']
+"#
+        );
+        let nodes = "socks5://127.0.0.1:9020#Office";
+        let rules = "# comment\n// ignored\nexample.org\n";
+        [
+            sub.clone(),
+            nodes.into(),
+            rules.into(),
+            sub.clone(),
+            nodes.replace("Office", "Home"),
+            rules.into(),
+            sub,
+            nodes.into(),
+            "# empty".into(),
+        ]
+    })
+    .await?;
+    let service = open().await?;
+    service
+        .call("panel.importSubscription", &json!({"url":url}))
+        .await?;
+    let id = service.updates.borrow()["active"].clone();
+    assert_eq!(
+        service.call("getProxies", &Value::Null).await?["proxies"]["Proxy"]["now"],
+        "Test-Office"
+    );
+    service.call("panel.updateSubscription", &id).await?;
+    let before = fs::read(root.path().join("profiles.enc"))?;
+    assert!(service.call("panel.updateSubscription", &id).await.is_err());
+    server.await??;
+    assert_eq!(before, fs::read(root.path().join("profiles.enc"))?);
+    drop(service);
+    let data = Profiles::load(root.path(), [9; 32]).await?;
+    let routing = &data.profiles[0].routing;
+    assert_eq!(
+        routing["rule-providers"]["list"]["payload"],
+        json!(["example.org"])
+    );
+    assert!(routing["proxy-providers"]["nodes"].get("path").is_none());
+    assert!(routing["proxy-providers"]["nodes"].get("url").is_none());
+    let restored = open().await?;
+    assert_eq!(
+        restored.call("getProxies", &Value::Null).await?["proxies"]["Proxy"]["now"],
+        "Test-Home"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn provider_download_respects_configured_limit() -> Result<()> {
+    let (url, server) = serve(|_| ["socks5://127.0.0.1:9020#Office".into()]).await?;
+    let mut config = json!({"proxy-providers":{"nodes":{"type":"http","url":url,"size-limit":10}}});
+    let error = providers::resolve(&mut config, &Url::parse(&url)?)
+        .await
+        .unwrap_err();
+    server.await??;
+    assert_eq!(error.to_string(), "provider too large");
+    Ok(())
+}
+
+#[tokio::test]
+async fn refresh_one_provider_keeps_siblings_and_rejects_stale_requests() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let open = || {
+        Service::open(
+            root.path().to_owned(),
+            7890,
+            [4; 32],
+            #[cfg(target_os = "android")]
+            None,
+        )
+    };
+    let (url,server) = serve(|url| [
+        format!(r#"
+proxy-providers:
+  work: {{type: http, url: {url}/nodes?token=secret, interval: 120, header: {{Authorization: [private]}}}}
+rule-providers:
+  work: {{type: http, url: {url}/rules, behavior: domain, format: text}}
+rules: ['RULE-SET,work,Proxy', 'MATCH,DIRECT']
+"#),
+        "socks5://127.0.0.1:9020#Office".into(),
+        "example.org".into(),
+        "socks5://127.0.0.1:9020#Home".into(),
+        "# empty".into(),
+    ]).await?;
+    let service = open().await?;
+    service
+        .call("panel.importSubscription", &json!({"url":url}))
+        .await?;
+    let snapshot = service.updates.borrow().clone();
+    let id = &snapshot["active"];
+    assert_eq!(snapshot["profiles"][0]["hasProviders"], true);
+    let rows = service.call("panel.getProviders", id).await?;
+    for data in [&snapshot, &rows] {
+        assert!(!data.to_string().contains("secret"));
+        assert!(!data.to_string().contains("private"));
+    }
+    let data = Profiles::load(root.path(), [4; 32]).await?;
+    let profile = &data.profiles[0];
+    let time = rows[0]["updated"].as_u64().unwrap();
+    assert!(profile.due_providers(time + 119999).is_empty());
+    let due = profile.due_providers(time + 120000);
+    assert_eq!(due.len(), 1);
+    drop(service);
+    let service = open().await?;
+    service.call("panel.updateProvider", &due[0]).await?;
+    assert!(service.call("panel.updateProvider", &due[0]).await.is_err());
+    let next = service.call("panel.getProviders", id).await?;
+    assert_ne!(next[0]["updated"], rows[0]["updated"]);
+    assert_eq!(next[1], rows[1]);
+    assert_eq!(
+        service.updates.borrow()["profiles"][0]["updated"],
+        profile.updated
+    );
+    let before = fs::read(root.path().join("profiles.enc"))?;
+    let rule = json!({"profileId":id,"type":"Rule","name":"work","updated":rows[1]["updated"]});
+    assert!(service.call("panel.updateProvider", &rule).await.is_err());
+    server.await??;
+    assert_eq!(before, fs::read(root.path().join("profiles.enc"))?);
+    assert_eq!(
+        service.call("getProxies", &Value::Null).await?["proxies"]["Proxy"]["now"],
+        "Home"
+    );
+    Ok(())
+}

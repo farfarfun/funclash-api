@@ -15,6 +15,7 @@ use tokio::{
 
 mod activity;
 mod profiles;
+mod routing;
 mod vault;
 mod webdav;
 
@@ -70,9 +71,15 @@ impl State {
         let Some(engine) = &self.engine else {
             return json!({"proxies":{}, "all":[]});
         };
-        let proxies = engine.proxies();
-        let all = proxies.as_object().unwrap().keys().collect::<Vec<_>>();
-        json!({"proxies":proxies, "all":all})
+        match self
+            .data
+            .active
+            .as_deref()
+            .and_then(|id| self.data.get(id).ok())
+        {
+            Some(profile) => profile.proxies(engine),
+            None => json!({"proxies":{}, "all":[]}),
+        }
     }
 }
 
@@ -161,6 +168,35 @@ impl Service {
                     _ => Ok(json!([])),
                 };
             }
+            "panel.getProviders" => {
+                return Ok(self.state.lock().await.data.get(string(args)?)?.providers());
+            }
+            "panel.updateProvider" => {
+                let id = string(&args["profileId"])?;
+                let old = self.state.lock().await.data.get(id)?.clone();
+                let mut refreshed = old.clone();
+                timeout(Duration::from_secs(30), refreshed.refresh_provider(args)).await??;
+                let mut state = self.state.lock().await;
+                let mut next = state.data.clone();
+                let reload = next.active.as_deref() == Some(id);
+                let current = next.get_mut(id)?;
+                ensure!(current.same_routing(&old), "stale provider");
+                current.apply_provider(refreshed)?;
+                self.commit(&mut state, next, reload, None).await?;
+                return Ok(json!(true));
+            }
+            "panel.getDnsOverrides" => {
+                return Ok(self
+                    .state
+                    .lock()
+                    .await
+                    .data
+                    .get(string(args)?)?
+                    .dns_overrides());
+            }
+            "panel.getAddedRules" => {
+                return Ok(self.state.lock().await.data.get(string(args)?)?.rules());
+            }
             "getProxies" => return Ok(self.state.lock().await.proxies()),
             _ => {}
         }
@@ -194,20 +230,16 @@ impl Service {
                 "duplicate subscription"
             );
             let reload = replacement.is_some() && next.active.as_deref() == Some(id);
-            let current = next
-                .profiles
-                .iter_mut()
-                .find(|p| p.id == id)
-                .context("unknown profile")?;
+            let current = next.get_mut(id)?;
             ensure!(
-                current.updated == old.updated
+                current.same_routing(&old)
+                    && current.updated == old.updated
                     && current.settings == old.settings
                     && current.label == old.label,
                 "stale edit"
             );
             if let Some(mut profile) = replacement {
-                profile.id = current.id.clone();
-                profile.picks = current.picks.clone();
+                profile.retain_edits(current);
                 *current = profile;
             }
             current.label = label.into();
@@ -224,11 +256,7 @@ impl Service {
             )),
             "panel.updateSubscription" => {
                 let profile = self.state.lock().await.data.get(string(args)?)?.clone();
-                Some((
-                    profile.url.clone(),
-                    profile.label.clone(),
-                    Some(profile.updated),
-                ))
+                Some((profile.url.clone(), profile.label.clone(), Some(profile)))
             }
             _ => None,
         };
@@ -242,16 +270,11 @@ impl Service {
             let current = &state.data;
             let mut next = current.clone();
             if let Some(revision) = revision {
-                let previous = next
-                    .profiles
-                    .iter_mut()
-                    .find(|p| p.id == args.as_str().unwrap_or_default())
-                    .context("unknown profile")?;
-                ensure!(previous.updated == revision, "stale update");
+                let previous = next.get_mut(string(args)?)?;
+                ensure!(previous.same_routing(&revision), "stale update");
                 profile.settings = previous.settings.clone();
                 profile.label = previous.label.clone();
-                profile.id = previous.id.clone();
-                profile.picks = previous.picks.clone();
+                profile.retain_edits(previous);
                 *previous = profile;
             } else {
                 next.insert(profile)?;
@@ -282,15 +305,21 @@ impl Service {
                 }
                 next.active != current.active
             }
+            "panel.setDnsOverrides" => {
+                let id = string(&args["profileId"])?;
+                next.get_mut(id)?.set_dns(args)?;
+                next.active.as_deref() == Some(id)
+            }
+            "panel.setAddedRules" => {
+                let id = string(&args["profileId"])?;
+                next.get_mut(id)?.set_rules(args)?;
+                next.active.as_deref() == Some(id)
+            }
             "panel.selectProxy" => {
                 let id = string(&args["profileId"])?;
                 ensure!(next.active.as_deref() == Some(id), "inactive profile");
                 let (group, proxy) = (string(&args["group"])?, string(&args["proxy"])?);
-                let profile = next
-                    .profiles
-                    .iter_mut()
-                    .find(|p| p.id == id)
-                    .context("unknown profile")?;
+                let profile = next.get_mut(id)?;
                 profile.picks[group] = json!(proxy);
                 selection = Some((group, proxy));
                 false
@@ -327,14 +356,11 @@ impl Service {
         if toggle {
             next.started = next.running.then(now);
         }
+        let prepared = next.prepare(&state.data, self.port, reload).await?;
         let staged = next.stage(self.root.clone(), self.key).await?;
         let previous = state.engine.clone();
         if reload || toggle {
-            let engine = if reload {
-                next.engine(self.port).await?
-            } else {
-                previous.clone()
-            };
+            let engine = if reload { prepared } else { previous.clone() };
             state.activate(engine, next.running).await?;
         } else if let Some((group, proxy)) = selection {
             state
@@ -405,6 +431,21 @@ impl Service {
                     .is_err()
                 {
                     eprintln!("Could not refresh subscription {id}. Keeping the previous nodes.");
+                }
+            }
+            let providers: Vec<_> = self
+                .state
+                .lock()
+                .await
+                .data
+                .profiles
+                .iter()
+                .filter(|p| p.settings.auto_update)
+                .flat_map(|p| p.due_providers(now()))
+                .collect();
+            for args in providers {
+                if self.call("panel.updateProvider", &args).await.is_err() {
+                    eprintln!("Could not refresh provider. Keeping the previous snapshot.");
                 }
             }
             tokio::time::sleep(Duration::from_secs(60)).await;
