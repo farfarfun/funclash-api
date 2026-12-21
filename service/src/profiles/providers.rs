@@ -110,7 +110,9 @@ async fn download(origin: &Url, provider: &Value, limit: usize) -> Result<Vec<u8
             continue;
         }
         ensure!(response.status().is_success(), "provider download failed");
-        let mut body = Vec::new();
+        let length = response.content_length().unwrap_or_default();
+        ensure!(length <= limit as u64, "provider too large");
+        let mut body = Vec::with_capacity((length as usize).min(64 << 10));
         while let Some(chunk) = response
             .chunk()
             .await
@@ -324,13 +326,16 @@ impl Profile {
         let name = source.name.clone();
         let routing = self.routing.clone();
         self.routing = tokio::task::spawn_blocking(move || {
+            if routing[key][&name]["payload"] == payload {
+                return routing;
+            }
             let mut config = (*routing).clone();
             config[key][name]["payload"] = payload;
             Arc::new(config)
         })
         .await?;
         let source = &mut Arc::make_mut(&mut self.sources)[index];
-        source.updated = now().max(source.updated + 1);
+        source.updated = now().max(source.updated.saturating_add(1));
         source.size = size;
         Ok(())
     }
