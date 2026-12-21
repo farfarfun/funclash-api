@@ -77,17 +77,10 @@ impl Profile {
     }
 
     pub(super) fn decode(text: &str) -> Result<(Value, Value)> {
-        let mut options = serde_saphyr::Options::default();
-        options.with_snippet = false;
-        let Ok(Value::Object(mut fields)) =
-            serde_saphyr::from_str_with_options::<Value>(text, options)
-        else {
-            let nodes = Engine::subscription(text)?;
-            return Ok((json!(nodes), Value::Null));
-        };
-        let nodes = fields.remove("proxies").unwrap_or_else(|| json!([]));
-        fields.retain(|key, _| ROUTING_KEYS.contains(&key.as_str()));
-        Ok((nodes, Value::Object(fields)))
+        let (nodes, mut config) = funclash_common::subscription::decode(text, Engine::subscription)?;
+        config.as_object_mut().context("expected mapping")?
+            .retain(|key, _| ROUTING_KEYS.contains(&key.as_str()));
+        Ok((nodes, config))
     }
 
     pub(super) fn validate(nodes: &Value, config: &mut Value) -> Result<()> {

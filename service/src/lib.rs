@@ -199,7 +199,10 @@ impl Service {
             "panel.getAddedRules" => {
                 return Ok(self.state.lock().await.data.get(string(args)?)?.rules());
             }
-            "getProxies" => return Ok(self.state.lock().await.proxies()),
+            "getProxies" => {
+                let response = self.state.lock().await.proxies();
+                return routing::snapshot(response, args);
+            }
             _ => {}
         }
 

@@ -133,3 +133,62 @@ mod tests {
         assert_eq!(picks, ["A/node"]);
     }
 }
+
+pub fn read_mapping(text: &str) -> Result<Value> {
+    let mut options = serde_saphyr::Options::default();
+    options.with_snippet = false;
+    let value: Value = serde_saphyr::from_str_with_options(text, options)?;
+    anyhow::ensure!(value.is_object(), "expected a YAML mapping");
+    Ok(value)
+}
+
+pub fn snapshot(mut response: Value, args: &Value) -> Result<Value> {
+    use sha2::{Digest, Sha256};
+    if args["compact"] != true {
+        return Ok(response);
+    }
+    let mut picks = json!({});
+    for (name, node) in response["proxies"].as_object_mut().context("missing nodes")? {
+        let fields = node.as_object_mut().context("invalid node")?;
+        if let Some(now) = fields.remove("now") {
+            picks[name] = now;
+        }
+        fields.retain(|key, _| matches!(key.as_str(),
+            "name" | "type" | "all" | "hidden" | "icon" | "testUrl"
+        ));
+    }
+    let mut digest = Sha256::new();
+    serde_json::to_writer(&mut digest, &response)?;
+    let revision = format!("{:x}", digest.finalize());
+    if args["revision"] == revision {
+        return Ok(json!({"revision":revision, "selections":picks}));
+    }
+    response["revision"] = revision.into();
+    for (name, now) in picks.as_object().unwrap() {
+        response["proxies"][name]["now"] = now.clone();
+    }
+    Ok(response)
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn only_send_selections_when_the_topology_matches() -> Result<()> {
+        let mut full = read_mapping("all: [A]\nproxies: {A: {name: A, type: Selector, all: [x,y], now: x, history: [1]}}")?;
+        assert_eq!(snapshot(full.clone(), &Value::Null)?, full);
+        let first = snapshot(full.clone(), &json!({"compact":true}))?;
+        assert_eq!(first["proxies"]["A"]["now"], "x");
+        assert!(first["proxies"]["A"].get("history").is_none());
+        let request = json!({"compact":true,"revision":first["revision"]});
+        full["proxies"]["A"]["now"] = "y".into();
+        let delta = snapshot(full.clone(), &request)?;
+        assert_eq!(delta["selections"]["A"], "y");
+        assert!(delta.get("proxies").is_none());
+        full["proxies"]["A"]["all"] = json!(["y","x"]);
+        assert_ne!(snapshot(full, &request)?["revision"], first["revision"]);
+        assert!(read_mapping("not a mapping").is_err());
+        Ok(())
+    }
+}
