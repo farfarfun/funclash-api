@@ -89,7 +89,9 @@ pub fn groups(config: &Value) -> Vec<&str> {
 pub fn proxies(nodes: Value, config: &Value) -> Value {
     let mut names = groups(config);
     names.retain(|&name| nodes[name]["all"].is_array());
-    json!({"proxies":nodes,"all":names})
+    let mut response = json!({"all":names});
+    response["proxies"] = nodes;
+    response
 }
 
 pub fn restore(selected: &Value, mut select: impl FnMut(&str, &str) -> Result<()>) {
@@ -160,10 +162,17 @@ pub fn snapshot(mut response: Value, args: &Value) -> Result<Value> {
     let mut digest = Sha256::new();
     serde_json::to_writer(&mut digest, &response)?;
     let revision = format!("{:x}", digest.finalize());
+    let mut digest = Sha256::new();
+    serde_json::to_writer(&mut digest, &picks)?;
+    let selection = format!("{:x}", digest.finalize());
     if args["revision"] == revision {
-        return Ok(json!({"revision":revision, "selections":picks}));
+        if args["selectionRevision"] == selection {
+            return Ok(json!({"revision":revision,"selectionRevision":selection,"unchanged":true}));
+        }
+        return Ok(json!({"revision":revision,"selectionRevision":selection,"selections":picks}));
     }
     response["revision"] = revision.into();
+    response["selectionRevision"] = selection.into();
     for (name, now) in picks.as_object().unwrap() {
         response["proxies"][name]["now"] = now.clone();
     }
@@ -204,6 +213,11 @@ mod snapshot_tests {
         let delta = snapshot(full.clone(), &request)?;
         assert_eq!(delta["selections"]["A"], "y");
         assert!(delta.get("proxies").is_none());
+        let unchanged = snapshot(full.clone(), &json!({
+            "compact":true,"revision":delta["revision"],"selectionRevision":delta["selectionRevision"]
+        }))?;
+        assert_eq!(unchanged["unchanged"], true);
+        assert!(unchanged.get("selections").is_none());
         full["proxies"]["A"]["all"] = json!(["y","x"]);
         assert_ne!(snapshot(full, &request)?["revision"], first["revision"]);
         assert!(read_mapping("not a mapping").is_err());
