@@ -15,7 +15,7 @@ use tokio::{
 
 mod activity;
 mod profiles;
-mod routing;
+use funclash_common::routing;
 mod vault;
 mod webdav;
 
@@ -91,6 +91,7 @@ pub struct Service {
     state: Mutex<State>,
     dav_client: reqwest::Client,
     dav_lock: Mutex<()>,
+    probe_slots: tokio::sync::Semaphore,
     updates: watch::Sender<Value>,
     traffic: broadcast::Sender<Value>,
 }
@@ -145,6 +146,7 @@ impl Service {
                 .timeout(Duration::from_secs(20))
                 .build()?,
             dav_lock: Mutex::new(()),
+            probe_slots: tokio::sync::Semaphore::new(32),
             updates,
             traffic: broadcast::channel(2).0,
         }))

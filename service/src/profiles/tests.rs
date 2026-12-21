@@ -155,6 +155,12 @@ async fn picks_survive_restart_and_invalid_refresh() -> Result<()> {
         .call("panel.importSubscription", &json!({"url":url}))
         .await?;
     let id = service.updates.borrow()["active"].clone();
+    let mut probes = json!({"profileId":id, "nodes":["absent", "absent"]});
+    assert_eq!(service.call("panel.delays", &probes).await?, json!({"absent":null}));
+    probes["details"] = json!(true);
+    assert_eq!(service.call("panel.delays", &probes).await?, json!({"absent":-2}));
+    probes["nodes"] = json!(["a","b","c","d","e","f","g"]);
+    assert!(service.call("panel.delays", &probes).await.is_err());
     let groups = service.call("getProxies", &Value::Null).await?;
     assert_eq!(groups["all"], json!(["GLOBAL", "Work", "Auto", "Backup"]));
     service

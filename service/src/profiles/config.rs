@@ -192,9 +192,9 @@ impl Profile {
             .as_array()
             .is_some_and(|g| !g.is_empty())
         {
-            routing::proxies(engine, &self.routing)
+            routing::proxies(engine.proxies(), &self.routing)
         } else {
-            routing::proxies(engine, &json!({"proxy-groups":[{"name":"Proxy"}]}))
+            routing::proxies(engine.proxies(), &json!({"proxy-groups":[{"name":"Proxy"}]}))
         }
     }
 
@@ -210,7 +210,7 @@ impl Profile {
                 value
             };
             let engine = Engine::from_yaml(&serde_json::to_string(&config)?)?;
-            routing::restore(&engine, &profile.picks);
+            routing::restore(&profile.picks, |group, member| engine.select(group, member));
             Ok(engine)
         })
         .await?

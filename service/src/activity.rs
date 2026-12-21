@@ -1,4 +1,5 @@
 use super::*;
+use funclash_common::probe;
 use std::collections::VecDeque;
 use tokio::sync::broadcast::error::TryRecvError;
 
@@ -88,7 +89,8 @@ impl Activity {
 impl Service {
     pub(super) async fn delays(&self, args: &Value) -> Result<Value> {
         let names = args["nodes"].as_array().context("missing nodes")?;
-        ensure!((1..=6).contains(&names.len()), "invalid batch size");
+        ensure!((1..=probe::MAX_BATCH).contains(&names.len()), "invalid batch size");
+        let _slots = self.probe_slots.acquire_many(names.len() as u32).await?;
         let engine = {
             let state = self.state.lock().await;
             ensure!(
@@ -97,23 +99,16 @@ impl Service {
             );
             state.engine.clone().context("missing engine")?
         };
-        let mut jobs = tokio::task::JoinSet::new();
-        for name in names {
-            let name = string(name)?.to_owned();
+        let detailed = args["details"] == true;
+        let timeout = if detailed {
+            args["timeout"].as_u64().unwrap_or(5000).clamp(1, 12000) as u32
+        } else {
+            5000
+        };
+        probe::batch(&args["nodes"], timeout, detailed, |name| {
             let engine = engine.clone();
-            jobs.spawn(async move {
-                let delay = engine
-                    .delay(&name, "https://www.gstatic.com/generate_204", 5000)
-                    .await
-                    .ok();
-                (name, delay)
-            });
-        }
-        let mut result = json!({});
-        while let Some(job) = jobs.join_next().await {
-            let (name, delay) = job?;
-            result[&name] = json!(delay);
-        }
-        Ok(result)
+            async move { engine.delay(&name, probe::DEFAULT_URL, timeout).await }
+        })
+        .await
     }
 }

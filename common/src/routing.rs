@@ -1,5 +1,4 @@
 use anyhow::{Context, Result};
-use funroute::Engine;
 use serde_json::{Value, json};
 
 pub fn normalize_proxy(proxy: &mut Value) {
@@ -87,19 +86,50 @@ pub fn groups(config: &Value) -> Vec<&str> {
     groups
 }
 
-pub fn proxies(engine: &Engine, config: &Value) -> Value {
-    let nodes = engine.proxies();
+pub fn proxies(nodes: Value, config: &Value) -> Value {
     let mut names = groups(config);
     names.retain(|&name| nodes[name]["all"].is_array());
     json!({"proxies":nodes,"all":names})
 }
 
-pub fn restore(engine: &Engine, selected: &Value) {
+pub fn restore(selected: &Value, mut select: impl FnMut(&str, &str) -> Result<()>) {
     if let Some(picks) = selected.as_object() {
         for (group, member) in picks {
             if let Some(name) = member.as_str() {
-                let _ = engine.select(group, name);
+                let _ = select(group, name);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_and_restore_without_reordering() {
+        let mut config = json!({
+            "proxy-groups":[{"name":"B"},{"name":"A"},{"name":"absent"}],
+            "proxies":[{"type":"hysteria2","mport":"1-8","ports":"9-12"}],
+            "rules":["DOMAIN,例子.com,B"],
+            "tun":{"file-descriptor":8},
+            "ntp":{"write-to-system":true}
+        });
+        normalize(&mut config).unwrap();
+        assert_eq!(config["proxies"][0], json!({"type":"hysteria2","ports":"9-12"}));
+        assert_eq!(config["rules"][0], "DOMAIN,xn--fsqu00a.com,B");
+        assert!(config["tun"].get("file-descriptor").is_none());
+        assert_eq!(config["ntp"], json!({}));
+        let once = config.clone();
+        normalize(&mut config).unwrap();
+        assert_eq!(config, once);
+        let nodes = json!({"A":{"all":[]},"B":{"all":[]},"GLOBAL":{"all":[]}});
+        assert_eq!(proxies(nodes, &config)["all"], json!(["GLOBAL","B","A"]));
+        let mut picks = Vec::new();
+        restore(&json!({"A":"node","B":null}), |group, member| {
+            picks.push(format!("{group}/{member}"));
+            Ok(())
+        });
+        assert_eq!(picks, ["A/node"]);
     }
 }
