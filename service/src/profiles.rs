@@ -80,6 +80,11 @@ pub(super) fn now() -> u64 {
 }
 
 impl Profile {
+    pub fn due(&self, time: u64) -> bool {
+        self.settings.auto_update
+            && time.saturating_sub(self.updated) >= u64::from(self.settings.interval_minutes) * 60_000
+    }
+
     pub fn same_routing(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.routing, &other.routing)
     }

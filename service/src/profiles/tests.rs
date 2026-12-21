@@ -440,3 +440,14 @@ rules: ['RULE-SET,work,Proxy', 'MATCH,DIRECT']
     );
     Ok(())
 }
+
+#[test]
+fn automatic_refresh_rechecks_current_settings() -> Result<()> {
+    let mut p = profile(YAML)?;
+    p.settings.interval_minutes = 1;
+    assert!(!p.due(p.updated + 59_999));
+    assert!(p.due(p.updated + 60_000));
+    p.settings.auto_update = false;
+    assert!(!p.due(u64::MAX));
+    Ok(())
+}

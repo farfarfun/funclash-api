@@ -153,6 +153,10 @@ impl Service {
     }
 
     pub async fn call(&self, method: &str, args: &Value) -> Result<Value> {
+        self.dispatch(method, args, None).await
+    }
+
+    async fn dispatch(&self, method: &str, args: &Value, scheduled: Option<u64>) -> Result<Value> {
         match method {
             "panel.setWebDav"
             | "panel.setWebDavAuto"
@@ -261,6 +265,11 @@ impl Service {
             )),
             "panel.updateSubscription" => {
                 let profile = self.state.lock().await.data.get(string(args)?)?.clone();
+                if let Some(revision) = scheduled
+                    && (profile.updated != revision || !profile.due(now()))
+                {
+                    return Ok(json!(false));
+                }
                 Some((profile.url.clone(), profile.label.clone(), Some(profile)))
             }
             _ => None,
@@ -276,6 +285,9 @@ impl Service {
             let mut next = current.clone();
             if let Some(revision) = revision {
                 let previous = next.get_mut(string(args)?)?;
+                if scheduled.is_some() && (!previous.due(now()) || !previous.same_routing(&revision)) {
+                    return Ok(json!(false));
+                }
                 ensure!(previous.same_routing(&revision), "stale update");
                 profile.settings = previous.settings.clone();
                 profile.label = previous.label.clone();
@@ -429,28 +441,25 @@ impl Service {
     }
 
     pub async fn refresh(&self) {
+        let mut failures = std::collections::HashMap::<String, (u64, u32, u64)>::new();
         loop {
-            let due: Vec<_> = self
-                .state
-                .lock()
-                .await
-                .data
-                .profiles
-                .iter()
-                .filter(|p| {
-                    p.settings.auto_update
-                        && now().saturating_sub(p.updated)
-                            >= u64::from(p.settings.interval_minutes) * 60000
-                })
-                .map(|p| p.id.clone())
+            let time = now();
+            let due: Vec<_> = self.state.lock().await.data.profiles.iter()
+                .filter(|p| p.due(time))
+                .map(|p| (p.id.clone(), p.updated))
                 .collect();
-            for id in due {
-                if self
-                    .call("panel.updateSubscription", &json!(id))
-                    .await
-                    .is_err()
-                {
-                    eprintln!("Could not refresh subscription {id}. Keeping the previous nodes.");
+            failures.retain(|id, (version, _, _)| due.iter().any(|(key, rev)| key == id && rev == version));
+            for (id, version) in due {
+                if failures.get(&id).is_some_and(|(_, _, retry)| time < *retry) {
+                    continue;
+                }
+                if self.dispatch("panel.updateSubscription", &json!(id), Some(version)).await.is_err() {
+                    let (_, count, retry) = failures.entry(id).or_insert((version, 0, 0));
+                    *retry = now().saturating_add(60_000 << (*count).min(4));
+                    *count = count.saturating_add(1);
+                    eprintln!("Automatic subscription refresh failed. Keeping the previous nodes.");
+                } else {
+                    failures.remove(&id);
                 }
             }
             let providers: Vec<_> = self
