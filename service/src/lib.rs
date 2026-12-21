@@ -187,7 +187,7 @@ impl Service {
                 let reload = next.active.as_deref() == Some(id);
                 let current = next.get_mut(id)?;
                 ensure!(current.same_routing(&old), "stale provider");
-                let reload = reload && !current.same_routing(&refreshed);
+                let reload = reload && !current.same_config(&refreshed);
                 current.apply_provider(refreshed)?;
                 self.commit(&mut state, next, reload, None).await?;
                 return Ok(json!(true));

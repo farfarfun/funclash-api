@@ -86,6 +86,10 @@ impl Profile {
     }
 
     pub fn same_routing(&self, other: &Self) -> bool {
+        self.same_config(other) && Arc::ptr_eq(&self.sources, &other.sources)
+    }
+
+    pub fn same_config(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.routing, &other.routing)
     }
 
