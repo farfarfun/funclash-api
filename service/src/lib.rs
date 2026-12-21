@@ -166,7 +166,7 @@ impl Service {
                     activity, engine, ..
                 } = &mut *state;
                 return match (activity, engine) {
-                    (Some(activity), Some(engine)) => activity.rows(engine, string(args)?),
+                    (Some(activity), Some(engine)) => activity.rows(engine, args),
                     _ => Ok(json!([])),
                 };
             }

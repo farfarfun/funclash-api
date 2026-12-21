@@ -280,7 +280,7 @@ impl Profiles {
             .webdav
             .as_ref()
             .map_or_else(|| json!({"configured":false}), webdav::WebDav::summary);
-        json!({"serviceVersion":env!("CARGO_PKG_VERSION"),"supportsDelayDetails":true,"supportsProviders":true,"supportsDnsOverrides":true,"supportsAddedRules":true,"webDav":webdav, "profiles":profiles, "active":self.active, "mode":self.mode, "startedAt":self.started})
+        json!({"serviceVersion":env!("CARGO_PKG_VERSION"),"supportsActivityPages":true,"supportsDelayDetails":true,"supportsProviders":true,"supportsDnsOverrides":true,"supportsAddedRules":true,"webDav":webdav, "profiles":profiles, "active":self.active, "mode":self.mode, "startedAt":self.started})
     }
 
     pub fn get(&self, id: &str) -> Result<&Profile> {
