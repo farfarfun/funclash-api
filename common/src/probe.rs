@@ -20,7 +20,7 @@ pub async fn batch<F>(
     nodes: &Value,
     timeout_ms: u32,
     detailed: bool,
-    request: impl Fn(String) -> F,
+    mut request: impl FnMut(String) -> F,
 ) -> Result<Value>
 where
     F: Future<Output = Result<u16>> + Send + 'static,
