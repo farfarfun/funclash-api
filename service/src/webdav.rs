@@ -179,6 +179,10 @@ impl WebDav {
     }
 }
 
+pub(super) fn sources(profiles: &[Profile]) -> HashSet<(String, String)> {
+    profiles.iter().map(|p| (p.id.clone(), p.url.clone())).collect()
+}
+
 impl Service {
     pub async fn sync_subscriptions(&self) {
         let mut tick = tokio::time::interval(Duration::from_secs(900));
@@ -241,17 +245,8 @@ impl Service {
         Ok(json!(true))
     }
 
-    async fn fetch_subscriptions(&self, dav: &WebDav) -> Result<Vec<Profile>> {
+    async fn fetch_subscriptions(&self, dav: &WebDav, mut known: HashSet<String>) -> Result<Vec<Profile>> {
         let sources = dav.download(&self.dav_client).await?;
-        let mut known: HashSet<_> = self
-            .state
-            .lock()
-            .await
-            .data
-            .profiles
-            .iter()
-            .map(|p| p.url.clone())
-            .collect();
         let mut added = Vec::new();
         let mut size = 0;
         for source in sources {
@@ -270,12 +265,15 @@ impl Service {
     }
 
     async fn restore_subscriptions(&self, dav: &WebDav) -> Result<Value> {
-        let result = timeout(Duration::from_secs(120), self.fetch_subscriptions(dav))
+        let baseline = sources(&self.state.lock().await.data.profiles);
+        let known = baseline.iter().map(|(_, url)| url.clone()).collect();
+        let result = timeout(Duration::from_secs(120), self.fetch_subscriptions(dav, known))
             .await
             .context("WebDAV timeout")
             .and_then(|r| r);
         let mut state = self.state.lock().await;
         let data = &mut state.data;
+        ensure!(sources(&data.profiles) == baseline, "subscriptions changed during restore");
         if matches!(&result, Ok(profiles) if profiles.is_empty())
             && let Some(settings) = data.webdav.as_mut()
             && !settings.failed
@@ -299,9 +297,7 @@ impl Service {
         dav.last_sync = Some(now());
         let before = next.profiles.len();
         for profile in profiles {
-            if !next.profiles.iter().any(|p| p.url == profile.url) {
-                next.insert(profile)?;
-            }
+            next.insert(profile)?;
         }
         let reload = next.active != data.active;
         let added = next.profiles.len() - before;

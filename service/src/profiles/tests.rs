@@ -451,3 +451,15 @@ fn automatic_refresh_rechecks_current_settings() -> Result<()> {
     assert!(!p.due(u64::MAX));
     Ok(())
 }
+
+#[test]
+fn restore_conflicts_track_membership_and_source_changes_only() -> Result<()> {
+    let mut p = profile(YAML)?;
+    let baseline = webdav::sources(std::slice::from_ref(&p));
+    p.label = "edited".into();
+    assert_eq!(baseline, webdav::sources(std::slice::from_ref(&p)));
+    p.url = "https://example.org/new".into();
+    assert_ne!(baseline, webdav::sources(&[p]));
+    assert_ne!(baseline, webdav::sources(&[]));
+    Ok(())
+}
