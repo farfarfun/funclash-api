@@ -52,6 +52,8 @@ pub(super) struct Profile {
     pub label: String,
     pub url: String,
     pub updated: u64,
+    #[serde(skip)]
+    pub previous: Option<Arc<Profile>>,
     #[serde(default)]
     quota: Option<Value>,
     nodes: Arc<Value>,
@@ -83,7 +85,7 @@ impl Profile {
     }
 
     pub fn summary(&self) -> Value {
-        json!({"id": self.id, "settings":self.settings, "label":self.label, "updated":self.updated, "quota":self.quota, "picks": self.picks, "hasProviders":!self.sources.is_empty()})
+        json!({"canRollback":self.previous.is_some(), "id": self.id, "settings":self.settings, "label":self.label, "updated":self.updated, "quota":self.quota, "picks": self.picks, "hasProviders":!self.sources.is_empty()})
     }
 
     pub fn retain_edits(&mut self, previous: &Self) {
@@ -164,6 +166,7 @@ impl Profile {
                 },
                 url: source.to_owned(),
                 updated: now(),
+                previous: None,
                 quota,
                 nodes: Arc::new(nodes),
                 routing: Arc::new(routing),

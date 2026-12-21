@@ -186,6 +186,14 @@ async fn picks_survive_restart_and_invalid_refresh() -> Result<()> {
         "Paris"
     );
     assert_eq!(fs::read(root.path().join("profiles.enc"))?, before);
+    let summary = service.updates.borrow()["profiles"][0].clone();
+    assert_eq!(summary["canRollback"], true);
+    let stale = json!({"profileId":id, "updated":0});
+    assert!(service.call("panel.rollbackSubscription", &stale).await.is_err());
+    let restore = json!({"profileId":id, "updated":summary["updated"]});
+    service.call("panel.rollbackSubscription", &restore).await?;
+    assert_eq!(service.updates.borrow()["profiles"][0]["canRollback"], false);
+    assert!(service.call("panel.rollbackSubscription", &restore).await.is_err());
     drop(service);
     let restored = open().await?;
     assert_eq!(

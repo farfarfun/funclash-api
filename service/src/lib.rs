@@ -280,6 +280,9 @@ impl Service {
                 profile.settings = previous.settings.clone();
                 profile.label = previous.label.clone();
                 profile.retain_edits(previous);
+                profile.updated = profile.updated.max(previous.updated.saturating_add(1));
+                previous.previous = None;
+                profile.previous = Some(std::sync::Arc::new(previous.clone()));
                 *previous = profile;
             } else {
                 next.insert(profile)?;
@@ -299,6 +302,18 @@ impl Service {
             "panel.activateProfile" => {
                 next.active = Some(next.get(string(args)?)?.id.clone());
                 next.active != current.active
+            }
+            "panel.rollbackSubscription" => {
+                let id = string(&args["profileId"])?;
+                let profile = next.get_mut(id)?;
+                ensure!(Some(profile.updated) == args["updated"].as_u64(), "stale update");
+                let mut old = (*profile.previous.take().context("history unavailable")?).clone();
+                ensure!(old.url == profile.url && old.id == profile.id, "stale subscription");
+                old.settings = profile.settings.clone();
+                old.label = profile.label.clone();
+                old.retain_edits(profile);
+                *profile = old;
+                next.active.as_deref() == Some(id)
             }
             "panel.deleteSubscription" => {
                 let id = string(args)?;
