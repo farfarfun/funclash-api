@@ -197,7 +197,14 @@ mod snapshot_tests {
         let delta = snapshot(full, &json!({"compact":true, "revision":first["revision"]}))?;
         assert_eq!(delta["selections"]["A"], "node-19999");
         assert!(serde_json::to_vec(&first)?.len() > 1_000_000);
-        assert!(serde_json::to_vec(&delta)?.len() < 256);
+        let unchanged = snapshot(json!({"all":first["all"],"proxies":first["proxies"]}), &json!({
+            "compact":true, "revision":first["revision"], "selectionRevision":first["selectionRevision"]
+        }))?;
+        let bytes = |value: &Value| serde_json::to_vec(value).unwrap().len();
+        println!("20000 nodes, bytes full={} selection={} unchanged={}", bytes(&first), bytes(&delta), bytes(&unchanged));
+        assert!(bytes(&delta) < 256);
+        assert!(bytes(&unchanged) < 256);
+        assert_eq!(unchanged["unchanged"], true);
         Ok(())
     }
 
