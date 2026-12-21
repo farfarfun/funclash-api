@@ -10,6 +10,34 @@ const ROUTING_KEYS: &[&str] = &[
     "rule-providers",
 ];
 
+fn trim_field(text: &str) -> &str {
+    text.trim_matches(|ch: char| ch.is_whitespace() || ch == '\u{feff}')
+}
+
+fn match_target(line: &str) -> Option<&str> {
+    let (kind, rest) = line.split_once(',')?;
+    let name = trim_field(rest.split(',').next()?);
+    (trim_field(kind).eq_ignore_ascii_case("MATCH") && !name.is_empty()).then_some(name)
+}
+
+fn placeholder(line: &str) -> Option<std::ops::Range<usize>> {
+    let (kind, rest) = line.split_once(',')?;
+    let policy = match trim_field(kind).to_ascii_uppercase().as_str() {
+        "SUB-RULE" => return None,
+        "MATCH" => rest,
+        "AND" | "OR" | "NOT" | "DOMAIN-REGEX" | "PROCESS-NAME-REGEX" | "PROCESS-PATH-REGEX" => {
+            rest.rsplit_once(',')?.1
+        }
+        _ => rest.split_once(',')?.1,
+    };
+    let field = policy.split(',').next()?;
+    if !trim_field(field).eq_ignore_ascii_case("MATCH") {
+        return None;
+    }
+    let start = line.len() - policy.len();
+    Some(start..start + field.len())
+}
+
 impl Profile {
     pub fn dns_overrides(&self) -> Value {
         json!({"revision": self.dns_revision, "dns": self.dns})
@@ -152,27 +180,16 @@ impl Profile {
         }
         if !self.added_rules.is_empty() {
             let rules = config["rules"].as_array_mut().context("invalid rules")?;
-            let target = rules
-                .iter()
-                .rev()
-                .filter_map(Value::as_str)
-                .find_map(|rule| {
-                    let (kind, name) = rule.split_once(',')?;
-                    kind.trim()
-                        .eq_ignore_ascii_case("MATCH")
-                        .then(|| name.trim())
-                });
+            let mut originals = rules.iter().rev().filter_map(Value::as_str);
+            let mut target = None;
             let mut added = Vec::with_capacity(self.added_rules.len());
             for rule in self.added_rules.iter() {
-                let mut fields: Vec<_> = rule.split(',').collect();
-                let index = fields
-                    .iter()
-                    .rposition(|part| !matches!(part.trim(), "src" | "no-resolve"))
-                    .context("missing rule target")?;
-                if index > 0 && fields[index].trim().eq_ignore_ascii_case("MATCH") {
-                    fields[index] = target.context("no MATCH rule")?;
+                let mut line = rule.clone();
+                if let Some(range) = placeholder(rule) {
+                    target = target.or_else(|| originals.find_map(match_target));
+                    line.replace_range(range, target.context("no MATCH rule")?);
                 }
-                added.push(Value::String(fields.join(",")));
+                added.push(Value::String(line));
             }
             rules.splice(..0, added);
         }

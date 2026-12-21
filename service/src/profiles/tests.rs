@@ -229,6 +229,36 @@ async fn edits_are_ordered_versioned_and_survive_refresh() -> Result<()> {
 }
 
 #[test]
+fn overrides_only_replace_policy_targets_and_keep_the_original_rules() -> Result<()> {
+    let mut profile = profile(YAML)?;
+    Arc::make_mut(&mut profile.routing)["rules"] =
+        json!(["MATCH,first", " match , Work ,extra", "MATCH, ", "DOMAIN,x,DIRECT"]);
+    let edit = json!({"revision":0,"rules":[
+        "IP-CIDR,MATCH, match ,src,no-resolve",
+        "SUB-RULE,(NETWORK,TCP),MATCH",
+        "AND,((NETWORK,TCP),(DOMAIN,MATCH)),MATCH",
+        "DOMAIN-REGEX,^a{1,3}$,MATCH",
+        "DOMAIN,MATCH,DIRECT",
+        "MATCH,MATCH"
+    ]});
+    profile.set_rules(&edit)?;
+    let config = profile.config("rule", 7890)?;
+    assert_eq!(config["rules"][0], "IP-CIDR,MATCH,Work,src,no-resolve");
+    assert_eq!(config["rules"][1], "SUB-RULE,(NETWORK,TCP),MATCH");
+    assert_eq!(config["rules"][2], "AND,((NETWORK,TCP),(DOMAIN,MATCH)),Work");
+    assert_eq!(config["rules"][3], "DOMAIN-REGEX,^a{1,3}$,Work");
+    assert_eq!(config["rules"][4], "DOMAIN,MATCH,DIRECT");
+    assert_eq!(config["rules"][5], "MATCH,Work");
+    assert_eq!(config["rules"][6], "MATCH,first");
+    assert_eq!(profile.rules()["rules"], edit["rules"]);
+    Arc::make_mut(&mut profile.routing)["rules"] = json!(["DOMAIN,x,DIRECT"]);
+    assert!(profile.config("rule", 7890).is_err());
+    profile.set_rules(&json!({"revision":1,"rules":["DOMAIN,MATCH,DIRECT"]}))?;
+    assert_eq!(profile.config("rule", 7890)?["rules"][0], "DOMAIN,MATCH,DIRECT");
+    Ok(())
+}
+
+#[test]
 fn dns_overrides_merge_and_clear_without_exposing_subscription_dns() -> Result<()> {
     let mut profile = profile(YAML)?;
     assert_eq!(profile.dns_overrides(), json!({"revision":0,"dns":{}}));
