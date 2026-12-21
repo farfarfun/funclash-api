@@ -86,6 +86,27 @@ fn page<'a>(rows: impl Iterator<Item = &'a Value>, args: &Value, max: usize) -> 
     Value::Array(rows.skip(offset).take(limit).cloned().collect())
 }
 
+fn recent(rows: &VecDeque<Value>, args: &Value) -> Result<Value> {
+    let query = args["query"].as_str().unwrap_or_default();
+    ensure!(query.len() <= 512, "query too long");
+    let text = query.to_lowercase();
+    let terms: Vec<_> = text.split_whitespace().collect();
+    let matches = rows.iter().filter(|row| {
+        if terms.is_empty() {
+            return true;
+        }
+        let mut fields = String::new();
+        for key in ["host", "type", "route"] {
+            if let Some(value) = row[key].as_str() {
+                fields.push_str(&value.to_lowercase());
+                fields.push('\n');
+            }
+        }
+        terms.iter().all(|term| fields.contains(*term))
+    });
+    Ok(page(matches, args, 100))
+}
+
 pub(super) struct Activity {
     live: Live,
     requests: Recent,
@@ -121,8 +142,8 @@ impl Activity {
                 }
                 page(self.live.rows.iter(), args, 200)
             }
-            "requests" => json!(self.requests.rows),
-            "dns" => json!(self.dns.rows),
+            "requests" => recent(&self.requests.rows, args)?,
+            "dns" => recent(&self.dns.rows, args)?,
             "live" => Value::Array(
                 engine.connections()["connections"]
                     .as_array()
@@ -167,6 +188,20 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filter_dns_before_paging_and_preserve_legacy_shape() -> Result<()> {
+        let rows = VecDeque::from([
+            json!({"host":"a.example","type":"AAAA","route":"NXDOMAIN"}),
+            json!({"host":"b.test","type":"A","route":"NOERROR"}),
+            json!({"host":"c.example","type":"A","route":"NXDOMAIN"}),
+        ]);
+        assert_eq!(recent(&rows, &json!("dns"))?, json!(rows));
+        let result = recent(&rows, &json!({"query":"NXdomain EXAMPLE","offset":1,"limit":1}))?;
+        assert_eq!(result, json!([rows[2]]));
+        assert!(recent(&rows, &json!({"query":"a".repeat(513)})).is_err());
+        Ok(())
+    }
 
     #[test]
     fn rank_before_paging_and_ignore_reset_counters() {
