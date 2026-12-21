@@ -175,6 +175,24 @@ mod snapshot_tests {
     use super::*;
 
     #[test]
+    fn large_selection_update_has_bounded_wire_size() -> Result<()> {
+        let names: Vec<_> = (0..20_000).map(|i| format!("node-{i}")).collect();
+        let mut nodes = json!({});
+        for name in &names {
+            nodes[name] = json!({"name": name, "type": "ss"});
+        }
+        nodes["A"] = json!({"name":"A", "type":"Selector", "all":names, "now":"node-0"});
+        let mut full = json!({"all":["A"], "proxies":nodes});
+        let first = snapshot(full.clone(), &json!({"compact":true}))?;
+        full["proxies"]["A"]["now"] = "node-19999".into();
+        let delta = snapshot(full, &json!({"compact":true, "revision":first["revision"]}))?;
+        assert_eq!(delta["selections"]["A"], "node-19999");
+        assert!(serde_json::to_vec(&first)?.len() > 1_000_000);
+        assert!(serde_json::to_vec(&delta)?.len() < 256);
+        Ok(())
+    }
+
+    #[test]
     fn only_send_selections_when_the_topology_matches() -> Result<()> {
         let mut full = read_mapping("all: [A]\nproxies: {A: {name: A, type: Selector, all: [x,y], now: x, history: [1]}}")?;
         assert_eq!(snapshot(full.clone(), &Value::Null)?, full);
