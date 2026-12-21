@@ -51,6 +51,17 @@ fn routing_preserves_rules_without_opening_ports() -> Result<()> {
 }
 
 #[test]
+fn default_group_avoids_node_names_and_matches_the_generated_rule() -> Result<()> {
+    let profile = profile("proxies: [{name: Proxy, type: socks5, server: 127.0.0.1, port: 9020}]")?;
+    let config = profile.config("rule", 7890)?;
+    assert_eq!(config["rules"][0], "MATCH,Proxy-2");
+    let engine = Engine::from_yaml(&config.to_string())?;
+    assert_eq!(profile.proxies(&engine)["all"], json!(["GLOBAL", "Proxy-2"]));
+    assert_eq!(engine.selected("Proxy-2").as_deref(), Some("Proxy"));
+    Ok(())
+}
+
+#[test]
 fn legacy_and_link_subscriptions_keep_the_default_selector() -> Result<()> {
     let mut old = serde_json::to_value(profile("socks5://127.0.0.1:9020#Local")?)?;
     old.as_object_mut().unwrap().remove("routing");

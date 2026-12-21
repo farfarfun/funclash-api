@@ -143,6 +143,22 @@ impl Profile {
         Ok(())
     }
 
+    fn selector_name(&self) -> String {
+        let names = self.nodes.as_array().into_iter().flatten()
+            .chain(self.routing["proxy-providers"].as_object().into_iter()
+                .flat_map(|providers| providers.values())
+                .flat_map(|provider| provider["payload"].as_array().into_iter().flatten()))
+            .filter_map(|node| node["name"].as_str())
+            .collect::<std::collections::HashSet<_>>();
+        let mut name = String::from("Proxy");
+        let mut index = 1;
+        while names.contains(name.as_str()) {
+            index += 1;
+            name = format!("Proxy-{index}");
+        }
+        name
+    }
+
     pub(super) fn config(&self, mode: &str, port: u16) -> Result<Value> {
         let mut config = json!({
             "mixed-port": port, "bind-address": "127.0.0.1", "allow-lan": false,
@@ -172,7 +188,7 @@ impl Profile {
                 .flat_map(|map| map.keys())
                 .collect();
             config["proxy-groups"] =
-                json!([{"type":"select","name":"Proxy","proxies":names,"use":providers}]);
+                json!([{"type":"select","name":self.selector_name(),"proxies":names,"use":providers}]);
         }
         if config["rules"].as_array().is_none_or(Vec::is_empty) {
             let first = string(&config["proxy-groups"][0]["name"])?;
@@ -204,7 +220,7 @@ impl Profile {
         {
             routing::proxies(engine.proxies(), &self.routing)
         } else {
-            routing::proxies(engine.proxies(), &json!({"proxy-groups":[{"name":"Proxy"}]}))
+            routing::proxies(engine.proxies(), &json!({"proxy-groups":[{"name":self.selector_name()}]}))
         }
     }
 
