@@ -398,6 +398,7 @@ rules: ['RULE-SET,work,Proxy', 'MATCH,DIRECT']
         "socks5://127.0.0.1:9020#Office".into(),
         "example.org".into(),
         "socks5://127.0.0.1:9020#Home".into(),
+        "socks5://127.0.0.1:9020#Home".into(),
         "# empty".into(),
     ]).await?;
     let service = open().await?;
@@ -429,6 +430,13 @@ rules: ['RULE-SET,work,Proxy', 'MATCH,DIRECT']
         service.updates.borrow()["profiles"][0]["updated"],
         profile.updated
     );
+    let original = service.state.lock().await.data.get(string(id)?)?.clone();
+    let repeat = json!({"profileId":id,"type":"Proxy","name":"work","updated":next[0]["updated"]});
+    service.call("panel.updateProvider", &repeat).await?;
+    let refreshed = service.state.lock().await.data.get(string(id)?)?.clone();
+    assert!(refreshed.same_config(&original));
+    assert!(!refreshed.same_routing(&original));
+    assert!(service.call("panel.updateProvider", &repeat).await.is_err());
     let before = fs::read(root.path().join("profiles.enc"))?;
     let rule = json!({"profileId":id,"type":"Rule","name":"work","updated":rows[1]["updated"]});
     assert!(service.call("panel.updateProvider", &rule).await.is_err());
