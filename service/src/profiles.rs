@@ -137,19 +137,8 @@ impl Profile {
             let quota = response
                 .headers()
                 .get("subscription-userinfo")
-                .and_then(|header| {
-                    let mut quota = json!({});
-                    for field in header.to_str().ok()?.split(';') {
-                        if let Some((key, raw)) = field.trim().split_once('=')
-                            && matches!(key, "upload" | "download" | "total" | "expire")
-                            && let Ok(value) = raw.trim().parse::<u64>()
-                            && value <= 9_007_199_254_740_991
-                        {
-                            quota[key] = json!(value);
-                        }
-                    }
-                    Some(quota)
-                });
+                .and_then(|header| header.to_str().ok())
+                .map(funclash_common::subscription::quota);
             let (nodes, mut routing) = tokio::task::spawn_blocking(move || {
                 Self::decode(std::str::from_utf8(response.body())?)
             })
