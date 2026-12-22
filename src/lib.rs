@@ -210,7 +210,7 @@ async fn answer(
     socket: &mut WebSocket,
     host: Arc<Service>,
     access: Arc<Access>,
-    owner: bool,
+    actor: access::Actor,
     queue: &mut VecDeque<Message>,
     call: &Value,
 ) -> Result<String> {
@@ -218,7 +218,7 @@ async fn answer(
     let method = call["method"].as_str().context("missing method")?;
     let name = method.to_owned();
     let args = call["arguments"].clone();
-    let request = tokio::spawn(async move { access.call(&host, owner, &name, &args).await });
+    let request = tokio::spawn(async move { access.call(&host, &actor, &name, &args).await });
     tokio::pin!(request);
     let result = loop {
         tokio::select! {
@@ -259,7 +259,7 @@ async fn session(mut socket: WebSocket, host: Arc<Service>, access: Arc<Access>)
         )
         .await;
     }
-    let Some((owner, revoked)) = access.authenticate(token) else {
+    let Some((actor, revoked)) = access.authenticate(token) else {
         return send(
             &mut socket,
             json!({"reject":{"reason":"badToken"}}).to_string(),
@@ -270,8 +270,7 @@ async fn session(mut socket: WebSocket, host: Arc<Service>, access: Arc<Access>)
     let mut updates = host.updates();
     let mut queue = VecDeque::new();
     let mut traffic = None::<broadcast::Receiver<Value>>;
-    let config =
-        json!({"owner":owner,"service":updates.borrow_and_update().clone(), "themeProps":{}});
+    let config = json!({"owner":actor.is_owner(),"service":updates.borrow_and_update().clone(), "themeProps":{}});
     send(
         &mut socket,
         json!({"welcome":{"protocol":PROTOCOL,"config":config}}).to_string(),
@@ -306,7 +305,7 @@ async fn session(mut socket: WebSocket, host: Arc<Service>, access: Arc<Access>)
                     continue;
                 }
                 {
-                    let reply = answer(&mut socket, host.clone(), access.clone(), owner, &mut queue, call);
+                    let reply = answer(&mut socket, host.clone(), access.clone(), actor.clone(), &mut queue, call);
                     tokio::pin!(reply);
                     tokio::select!{
                         biased;
