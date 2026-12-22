@@ -29,6 +29,8 @@ use tokio::{sync::broadcast, time::timeout};
 use tower_http::services::ServeDir;
 
 mod access;
+#[cfg(any(target_env = "ohos", all(test, target_os = "linux")))]
+mod harmony;
 mod keys;
 pub use access::Access;
 
