@@ -15,7 +15,7 @@ use tokio::{
 
 mod activity;
 mod profiles;
-use funclash_common::routing;
+use funclash_common::{routing, traffic};
 mod vault;
 mod webdav;
 
@@ -35,6 +35,7 @@ struct State {
     engine: Option<Engine>,
     listener: Option<Running>,
     activity: Option<activity::Activity>,
+    history: traffic::History,
 }
 
 impl State {
@@ -121,6 +122,7 @@ impl Service {
             engine,
             listener: None,
             activity: None,
+            history: Default::default(),
         };
         if state.data.running {
             match state.activate(state.engine.clone(), true).await {
@@ -166,6 +168,9 @@ impl Service {
             | "panel.restoreSubscriptions" => return self.webdav(method, args).await,
             "panel.getStartTime" => return Ok(self.updates.borrow()["startedAt"].clone()),
             "panel.delays" => return self.delays(args).await,
+            "getTotalTraffic" if args["history"] == false => {
+                return Ok(self.state.lock().await.history.rows(now() / 3_600_000));
+            }
             "panel.activity" => {
                 let mut state = self.state.lock().await;
                 let State {
@@ -423,6 +428,9 @@ impl Service {
             }
             return Err(error.error.into());
         }
+        if reload {
+            state.history.reset_counter();
+        }
         state.data = next;
         self.updates.send_replace(state.data.snapshot());
         Ok(())
@@ -444,8 +452,13 @@ impl Service {
                 && let Some(engine) = &state.engine
             {
                 let counters = engine.traffic();
+                let live = engine.connection_count();
+                state.history.sample(now() / 3_600_000, [
+                    counters["upTotal"].as_u64().unwrap_or_default(),
+                    counters["downTotal"].as_u64().unwrap_or_default(),
+                ]);
                 let _ = self.traffic.send(json!({
-                    "requests":requests,"dns":dns,"live":engine.connection_count(),
+                    "requests":requests,"dns":dns,"live":live,
                     "rate":{"up":counters["up"], "down":counters["down"]},
                     "total":{"up":counters["upTotal"], "down":counters["downTotal"]}
                 }));

@@ -3,3 +3,4 @@ pub mod connections;
 pub mod routing;
 pub mod probe;
 pub mod subscription;
+pub mod traffic;

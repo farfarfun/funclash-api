@@ -172,6 +172,9 @@ async fn picks_survive_restart_and_invalid_refresh() -> Result<()> {
     assert_eq!(service.call("panel.delays", &probes).await?, json!({"absent":-2}));
     probes["nodes"] = json!(["a","b","c","d","e","f","g"]);
     assert!(service.call("panel.delays", &probes).await.is_err());
+    let history = service.call("getTotalTraffic", &json!({"history":false})).await?;
+    assert_eq!(history, json!([]));
+    assert!(service.call("getTotalTraffic", &json!({"history":true})).await.is_err());
     let groups = service.call("getProxies", &Value::Null).await?;
     assert_eq!(groups["all"], json!(["GLOBAL", "Work", "Auto", "Backup"]));
     service
