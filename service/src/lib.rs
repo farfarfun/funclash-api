@@ -14,6 +14,7 @@ use tokio::{
 };
 
 mod activity;
+mod dashboard;
 mod network;
 pub use network::Network;
 mod profiles;
@@ -37,11 +38,14 @@ struct State {
     engine: Option<Engine>,
     listener: Option<Running>,
     activity: Option<activity::Activity>,
+    logs: Option<dashboard::Logs>,
     history: traffic::History,
 }
 
 impl State {
     async fn activate(&mut self, engine: Option<Engine>, running: bool) -> Result<()> {
+        let logs = engine.as_ref().filter(|_| running && self.data.vpn.is_some())
+            .map(|engine| dashboard::Logs::new(engine.clone()));
         let activity = engine
             .as_ref()
             .filter(|_| running)
@@ -55,6 +59,7 @@ impl State {
                     if let Some(open) = &self.tunnel {
                         let fd = open(&next)?;
                         self.listener = Some(next.start_with_tun_fd(fd).await?);
+                        self.logs = logs;
                         self.activity = activity;
                         self.engine = engine;
                         return Ok(());
@@ -65,6 +70,7 @@ impl State {
         } else {
             self.listener = None;
         }
+        self.logs = logs;
         self.activity = activity;
         self.engine = engine;
         Ok(())
@@ -141,6 +147,7 @@ impl Service {
             engine,
             listener: None,
             activity: None,
+            logs: None,
             history: Default::default(),
         };
         if state.data.running {

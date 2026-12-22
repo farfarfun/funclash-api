@@ -29,6 +29,8 @@ use tokio::{sync::broadcast, time::timeout};
 use tower_http::services::ServeDir;
 
 mod access;
+#[cfg(unix)]
+mod control;
 #[cfg(any(target_env = "ohos", all(test, target_os = "linux")))]
 mod harmony;
 mod keys;
@@ -155,7 +157,7 @@ async fn run(
         if path.try_exists()? {
             fs::remove_file(&path)?;
         }
-        Some(tokio::net::UnixListener::bind(path)?)
+        Some((tokio::net::UnixListener::bind(path)?, control::bind(&root)?))
     } else {
         None
     };
@@ -177,8 +179,9 @@ async fn run(
         result=axum::serve(listener,app).into_future()=> result?,
         _=async {
             #[cfg(unix)]
-            if let Some(socket) = vpn_socket {
+            if let Some((socket, commands)) = vpn_socket {
                 return tokio::select! {
+                    _ = control::listen(commands, &host) => (),
                     _ = host.vpn_ended() => (),
                     _ = async {
                         loop {

@@ -164,6 +164,14 @@ pub(super) fn command(dir: &Path, api: i32, args: Value) -> Result<Value> {
             save(dir, "vpn-apps", policy)?;
             Ok(json!({}))
         }
+        "summary" | "logs" | "connections" | "diagnose" | "close" | "closeAll" => {
+            control::request(&dir.join("service"), &args)
+        }
+        "preflight" => {
+            let _ = Policy::load(dir, limit)?;
+            ensure!(available(network(dir)?.port), "port_in_use");
+            Ok(json!({}))
+        }
         "plan" => Ok(Policy::load(dir, limit)?.plan(network(dir)?)),
         "network" => Ok(json!(network(dir)?)),
         "checkPort" | "nextPort" => {

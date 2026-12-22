@@ -43,7 +43,8 @@ fn connection(item: &Value) -> Value {
         .as_str()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| meta["destinationIP"].as_str().unwrap_or_default());
-    json!({"host":host,"port":meta["destinationPort"],"type":meta["network"],"route":item["chains"][0],"up":item["upload"],"down":item["download"]})
+    json!({"start":item["start"],"rule":item["rule"],"rulePayload":item["rulePayload"],
+        "host":host,"port":meta["destinationPort"],"type":meta["network"],"route":item["chains"][0],"up":item["upload"],"down":item["download"]})
 }
 
 #[derive(Default)]
@@ -166,6 +167,10 @@ pub(super) struct Activity {
 }
 
 impl Activity {
+    pub fn invalidate(&mut self) {
+        self.live = Live::default();
+    }
+
     pub fn new(engine: &Engine) -> Self {
         Self {
             live: Live::default(),
