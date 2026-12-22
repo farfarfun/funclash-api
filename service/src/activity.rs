@@ -319,3 +319,40 @@ mod tests {
         assert_eq!(page(live.current.rows.iter(), &json!({"offset":999}), 200), json!([]));
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+#[ignore = "ten minute pressure replay"]
+fn live_snapshot_soak() -> Result<()> {
+    fn rss_kib() -> Result<usize> {
+        let status = std::fs::read_to_string("/proc/self/status")?;
+        let line = status.lines().find(|s| s.starts_with("VmRSS:")).context("RSS")?;
+        Ok(line.split_whitespace().nth(1).context("RSS value")?.parse()?)
+    }
+
+    let mut live = Live::default();
+    let start = Instant::now();
+    let mut warm = 0;
+    let mut round = 0;
+    while start.elapsed() < Duration::from_secs(600) {
+        let rows: Vec<_> = (0..5000).map(|i| json!({
+            "id": format!("{round}-{i}"), "download":i, "metadata":{"host":"stress.test"}
+        })).collect();
+        live.update(json!({"connections":rows}), Instant::now());
+        let page = live.search(&json!({"query":"stress.test"}))?;
+        assert_eq!(page["rows"].as_array().unwrap().len(), 200);
+        round += 1;
+        if round == 50 {
+            warm = rss_kib()?;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let end = rss_kib()?;
+    println!("soak rounds={round} warm_kib={warm} final_kib={end}");
+    assert!(warm > 0 && end <= warm + 32 * 1024);
+    for _ in 0..2 {
+        live.update(json!({"connections":[]}), Instant::now());
+    }
+    assert!(live.current.rows.is_empty() && live.previous.unwrap().rows.is_empty());
+    Ok(())
+}

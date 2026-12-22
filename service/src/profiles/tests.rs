@@ -474,3 +474,45 @@ fn restore_conflicts_track_membership_and_source_changes_only() -> Result<()> {
     assert_ne!(baseline, webdav::sources(&[]));
     Ok(())
 }
+
+#[tokio::test]
+async fn refresh_probe_and_switch_release_subscribers_and_slots() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let service = Service::open(
+        root.path().to_owned(),
+        7890,
+        [7; 32],
+        #[cfg(target_os = "android")]
+        None,
+    ).await?;
+    let (url, server) = serve(|_| [(); 18].map(|_| YAML.to_owned())).await?;
+    for suffix in ["a", "b"] {
+        service.call("panel.importSubscription", &json!({"url":format!("{url}/{suffix}")})).await?;
+    }
+    let profiles = service.updates.borrow()["profiles"].clone();
+    let slots = service.probe_slots.available_permits();
+    for round in 0usize..16 {
+        let active = service.updates.borrow()["active"].clone();
+        let next = &profiles[(round + 1) % 2]["id"];
+        assert_ne!(next, &active);
+        let watchers: Vec<_> = (0..64).map(|_| (service.updates(), service.traffic())).collect();
+        let args = json!({"profileId":active,"nodes":["Tokyo"],"details":true,"timeout":200});
+        let (probe, refresh, switch) = tokio::join!(
+            biased;
+            service.call("panel.delays", &args),
+            service.call("panel.updateSubscription", &active),
+            service.call("panel.activateProfile", next),
+        );
+        assert!(probe?["Tokyo"].is_number());
+        refresh?;
+        switch?;
+        assert_eq!(&service.updates.borrow()["active"], next);
+        drop(watchers);
+        assert_eq!(service.traffic.receiver_count(), 0);
+        assert_eq!(service.updates.receiver_count(), 0);
+        assert_eq!(service.probe_slots.available_permits(), slots);
+    }
+    server.await??;
+    assert_eq!(Arc::strong_count(&service), 1);
+    Ok(())
+}
