@@ -161,6 +161,7 @@ fn recent(rows: &VecDeque<Value>, args: &Value) -> Result<Value> {
 }
 
 pub(super) struct Activity {
+    pub group: OnceLock<String>,
     live: Live,
     requests: Recent,
     dns: Recent,
@@ -173,6 +174,7 @@ impl Activity {
 
     pub fn new(engine: &Engine) -> Self {
         Self {
+            group: OnceLock::new(),
             live: Live::default(),
             requests: Recent::new(engine.subscribe_connections()),
             dns: Recent::new(engine.subscribe_dns()),

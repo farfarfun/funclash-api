@@ -134,7 +134,7 @@ pub(super) fn command(dir: &Path, api: i32, args: Value) -> Result<Value> {
             let policy = Policy::load(dir, limit)?;
             Ok(
                 json!({"mode":policy.mode,"allow":policy.allow.lines().collect::<Vec<_>>(),
-                "bypass":policy.bypass.lines().collect::<Vec<_>>(),"limit":limit}),
+                "bypass":policy.bypass.lines().collect::<Vec<_>>(),"limit":limit,"bypassLimit":limit-1}),
             )
         }
         "select" => {
@@ -170,6 +170,27 @@ pub(super) fn command(dir: &Path, api: i32, args: Value) -> Result<Value> {
         "preflight" => {
             let _ = Policy::load(dir, limit)?;
             ensure!(available(network(dir)?.port), "port_in_use");
+            Ok(json!({"session":rand::random::<u128>().to_string()}))
+        }
+        "reportFailure" | "failure" => {
+            let session = args["session"].as_str().context("missing session")?;
+            session.parse::<u128>()?;
+            let file = "vpn-failure.json";
+            if args["action"] == "reportFailure" {
+                let reason = match args["reason"].as_str() {
+                    Some("tunnel") => "tunnel",
+                    Some("key") => "key",
+                    Some("core") if !available(network(dir)?.port) => "port_in_use",
+                    Some("core") => "core",
+                    _ => bail!("invalid failure"),
+                };
+                save(dir, file, json!({"session":session,"reason":reason}))?;
+            } else if dir.join(file).try_exists()? {
+                let last: Value = serde_json::from_reader(fs::File::open(dir.join(file))?)?;
+                if last["session"] == session {
+                    return Ok(json!({"reason":last["reason"]}));
+                }
+            }
             Ok(json!({}))
         }
         "plan" => Ok(Policy::load(dir, limit)?.plan(network(dir)?)),
@@ -238,6 +259,25 @@ mod tests {
             json!({"action":"select","mode":"only","selected":"org.a\norg.b","input":"org.b","add":false}),
         )?;
         assert_eq!(filtered["names"], json!(["org.a"]));
+        Ok(())
+    }
+
+    #[test]
+    fn only_matching_attempt_can_read_a_failure() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let send = |request| command(tmp.path(), 23, request);
+        let mut request = json!({"action":"reportFailure","session":"123","reason":"key"});
+        send(request.clone())?;
+        request["reason"] = json!("private detail");
+        assert!(send(request).is_err());
+        assert_eq!(
+            send(json!({"action":"failure","session":"123"}))?,
+            json!({"reason":"key"})
+        );
+        assert_eq!(
+            send(json!({"action":"failure","session":"456"}))?,
+            json!({})
+        );
         Ok(())
     }
 

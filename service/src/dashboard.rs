@@ -58,26 +58,6 @@ impl Drop for Logs {
     }
 }
 
-fn selection(profile: &Profile, mode: &str) -> (String, String) {
-    if mode == "direct" {
-        return (String::new(), "DIRECT".into());
-    }
-    if let Some(picks) = profile.picks.as_object() {
-        if let Some((group, node)) = picks
-            .get_key_value("GLOBAL")
-            .filter(|_| mode == "global")
-            .or_else(|| {
-                picks
-                    .iter()
-                    .find(|(key, _)| mode == "rule" && *key != "GLOBAL")
-            })
-        {
-            return (group.clone(), node.as_str().unwrap_or_default().to_owned());
-        }
-    }
-    (String::new(), String::new())
-}
-
 impl Service {
     pub async fn dashboard(&self, args: &Value) -> Result<Value> {
         let mut state = self.state.lock().await;
@@ -86,7 +66,21 @@ impl Service {
         let profile = state
             .data
             .get(state.data.active.as_deref().context("inactive")?)?;
-        let (group, node) = selection(profile, &state.data.mode);
+        let activity = state.activity.as_ref().context("inactive")?;
+        let group = match state.data.mode.as_str() {
+            "direct" => "",
+            "global" => "GLOBAL",
+            _ => activity
+                .group
+                .get_or_init(|| profile.primary_group())
+                .as_str(),
+        }
+        .to_owned();
+        let node = if group.is_empty() {
+            "DIRECT".to_owned()
+        } else {
+            engine.selected(&group).unwrap_or_default()
+        };
         match string(&args["action"])? {
             "summary" => {
                 let seconds = now().saturating_sub(state.data.started.unwrap_or_else(now)) / 1000;

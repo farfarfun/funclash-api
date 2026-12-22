@@ -143,6 +143,11 @@ impl Profile {
         Ok(())
     }
 
+    pub fn primary_group(&self) -> String {
+        self.routing["proxy-groups"][0]["name"].as_str()
+            .map(str::to_owned).unwrap_or_else(|| self.selector_name())
+    }
+
     fn selector_name(&self) -> String {
         let names = self.nodes.as_array().into_iter().flatten()
             .chain(self.routing["proxy-providers"].as_object().into_iter()
