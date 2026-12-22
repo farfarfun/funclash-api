@@ -1,6 +1,6 @@
 use super::*;
 use funclash_common::probe;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::time::Instant;
 use tokio::sync::broadcast::error::TryRecvError;
 
@@ -49,36 +49,25 @@ fn connection(item: &Value) -> Value {
 struct Live {
     revision: String,
     at: Option<Instant>,
-    totals: HashMap<String, (u64, u64)>,
+    ranker: funclash_common::connections::Ranker,
     rows: Vec<Value>,
 }
 
 impl Live {
-    fn update(&mut self, snapshot: Value, now: Instant) {
+    fn update(&mut self, mut snapshot: Value, now: Instant) {
         self.revision = rand::random::<u64>().to_string();
-        let elapsed = self.at.replace(now).map(|at| now.duration_since(at).as_secs_f64());
-        let previous = std::mem::take(&mut self.totals);
+        self.at = Some(now);
         self.rows.clear();
-        for item in snapshot["connections"].as_array().into_iter().flatten() {
-            let mut row = connection(item);
-            if let Some(id) = item["id"].as_str() {
-                let up = item["upload"].as_u64().unwrap_or_default();
-                let down = item["download"].as_u64().unwrap_or_default();
-                if let (Some((sent, received)), Some(seconds)) = (previous.get(id), elapsed) {
-                    let rate = |delta: u64| (delta as f64 / seconds.max(0.5)).round() as u64;
-                    row["uploadSpeed"] = rate(up.saturating_sub(*sent)).into();
-                    row["downloadSpeed"] = rate(down.saturating_sub(*received)).into();
+        if let Some(rows) = snapshot["connections"].as_array_mut() {
+            self.ranker.rank(rows, now);
+            self.rows.extend(rows.iter().map(|item| {
+                let mut row = connection(item);
+                for key in ["id", "uploadSpeed", "downloadSpeed"] {
+                    row[key] = item[key].clone();
                 }
-                self.totals.insert(id.to_owned(), (up, down));
-                row["id"] = id.into();
-            }
-            self.rows.push(row);
+                row
+            }));
         }
-        self.rows.sort_by_cached_key(|row| {
-            let total = |a: &str, b: &str| row[a].as_u64().unwrap_or_default()
-                .saturating_add(row[b].as_u64().unwrap_or_default());
-            std::cmp::Reverse((total("uploadSpeed", "downloadSpeed"), total("up", "down")))
-        });
     }
 
     fn search(&self, args: &Value) -> Result<Value> {
@@ -247,7 +236,7 @@ mod tests {
         for count in [0, 200, 201, 1000] {
             let mut live = Live::default();
             let rows: Vec<_> = (0..count).map(|i| json!({
-                "id":i.to_string(), "metadata":{"host":format!("host-{i}.test"),
+                "id":i.to_string(), "download":count-i, "metadata":{"host":format!("host-{i}.test"),
                 "destinationPort":443, "network":"TCP"}, "chains":["Proxy"]
             })).collect();
             live.update(json!({"connections":rows}), Instant::now());

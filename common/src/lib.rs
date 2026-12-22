@@ -1,4 +1,5 @@
 pub mod address;
+pub mod connections;
 pub mod routing;
 pub mod probe;
 pub mod subscription;
