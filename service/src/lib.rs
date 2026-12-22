@@ -14,6 +14,8 @@ use tokio::{
 };
 
 mod activity;
+mod network;
+pub use network::Network;
 mod profiles;
 use funclash_common::{routing, traffic};
 mod vault;
@@ -113,11 +115,22 @@ impl Service {
         key: vault::Key,
         #[cfg(unix)] tunnel: Option<OpenTunnel>,
     ) -> Result<Arc<Self>> {
+        Self::open_network(root, Network { port, ..Default::default() }, key,
+            #[cfg(unix)] tunnel).await
+    }
+
+    pub async fn open_network(
+        root: PathBuf,
+        network: Network,
+        key: vault::Key,
+        #[cfg(unix)] tunnel: Option<OpenTunnel>,
+    ) -> Result<Arc<Self>> {
+        let port = network.port;
         let mut data = Profiles::load(&root, key).await?;
         #[cfg(unix)]
         if tunnel.is_some() && !cfg!(target_os = "android") {
             ensure!(data.active.is_some(), "import a subscription first");
-            data.vpn = true;
+            data.vpn = Some(network);
             data.running = true;
         }
         let engine = data.engine(port).await?;
@@ -133,7 +146,7 @@ impl Service {
         if state.data.running {
             match state.activate(state.engine.clone(), true).await {
                 Ok(()) => state.data.started = Some(now()),
-                Err(error) if state.data.vpn => return Err(error),
+                Err(error) if state.data.vpn.is_some() => return Err(error),
                 Err(_) => {
                     eprintln!(
                         "Could not restore the proxy listener. Check the proxy port and start it from the panel."

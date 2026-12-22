@@ -188,7 +188,7 @@ pub(super) struct Profiles {
     pub mode: String,
     pub running: bool,
     #[serde(skip)]
-    pub vpn: bool,
+    pub vpn: Option<Network>,
     #[serde(skip)]
     pub started: Option<u64>,
 }
@@ -264,7 +264,7 @@ impl Profiles {
             active: None,
             mode: "rule".into(),
             running: false,
-            vpn: false,
+            vpn: None,
             started: None,
         })
     }
@@ -311,7 +311,7 @@ impl Profiles {
 
     pub async fn stage(&self, root: PathBuf, key: vault::Key) -> Result<tempfile::NamedTempFile> {
         let mut data = self.clone();
-        if data.vpn {
+        if data.vpn.is_some() {
             data.running = false;
         }
         tokio::task::spawn_blocking(move || {

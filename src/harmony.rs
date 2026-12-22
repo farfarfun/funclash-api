@@ -1,4 +1,43 @@
 use super::*;
+mod settings;
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn funclash_settings(
+    root: *const c_char,
+    api: i32,
+    request: *const c_char,
+    out: *mut u8,
+    capacity: usize,
+) -> bool {
+    if root.is_null() || request.is_null() || out.is_null() {
+        return false;
+    }
+    let Ok(path) = unsafe { CStr::from_ptr(root) }.to_str() else {
+        return false;
+    };
+    let Ok(args) = serde_json::from_slice(unsafe { CStr::from_ptr(request) }.to_bytes()) else {
+        return false;
+    };
+    let response = settings::command(Path::new(path), api, args).unwrap_or_else(|error| {
+        let message = error.to_string();
+        let code = match message.as_str() {
+            "invalid_port" | "invalid_mtu" | "invalid_network" | "invalid_bundle"
+            | "too_many_apps" | "empty_allow" | "port_in_use" | "no_port" => message.as_str(),
+            _ => "settings_error",
+        };
+        json!({"error":code})
+    });
+    let text = response.to_string();
+    if text.len() >= capacity {
+        return false;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(text.as_ptr(), out, text.len());
+        *out.add(text.len()) = 0;
+    }
+    true
+}
+
 use std::os::fd::BorrowedFd;
 use std::{ffi::CStr, os::raw::c_char, sync::Mutex, thread};
 use tokio::sync::oneshot;
@@ -17,7 +56,12 @@ extern "C" fn funclash_network_changed() {
 }
 
 impl Host {
-    fn start(root: PathBuf, key: [u8; 32], tunnel: Option<OpenTunnel>) -> Result<(Self, String)> {
+    fn start(
+        root: PathBuf,
+        key: [u8; 32],
+        network: Network,
+        tunnel: Option<OpenTunnel>,
+    ) -> Result<(Self, String)> {
         let (stop, stopped) = oneshot::channel();
         let (ready, address) = oneshot::channel();
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -27,7 +71,7 @@ impl Host {
         let worker = thread::Builder::new().spawn(move || {
             runtime.block_on(async {
                 tokio::select! {
-                    _ = run(root, None, ([127,0,0,1],0).into(), 7890, Some(ready), Some(key), tunnel) => (),
+                    _ = run(root, None, ([127,0,0,1],0).into(), network, Some(ready), Some(key), tunnel) => (),
                     _ = stopped => (),
                 }
             });
@@ -54,6 +98,7 @@ unsafe extern "C" fn funclash_open(
     root: *const c_char,
     key: *const [u8; 32],
     fd: i32,
+    settings: *const c_char,
     out: *mut [u8; 128],
 ) -> bool {
     if root.is_null() || key.is_null() || out.is_null() {
@@ -62,6 +107,17 @@ unsafe extern "C" fn funclash_open(
     let Ok(path) = unsafe { CStr::from_ptr(root) }.to_str() else {
         return false;
     };
+    if settings.is_null() {
+        return false;
+    }
+    let Ok(network) =
+        serde_json::from_slice::<Network>(unsafe { CStr::from_ptr(settings) }.to_bytes())
+    else {
+        return false;
+    };
+    if network.validate().is_err() {
+        return false;
+    }
     let Ok(mut slot) = HOST.lock() else {
         return false;
     };
@@ -79,7 +135,7 @@ unsafe extern "C" fn funclash_open(
         }
         _ => return false,
     };
-    let Ok((host, link)) = Host::start(path.into(), unsafe { *key }, tunnel) else {
+    let Ok((host, link)) = Host::start(path.into(), unsafe { *key }, network, tunnel) else {
         return false;
     };
     if link.len() >= 128 {
@@ -140,9 +196,10 @@ unsafe extern "C" fn funclash_vpn_panel(root: *const c_char, out: *mut [u8; 128]
 fn local_panel_rotates_credentials_and_releases_directory() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = std::ffi::CString::new(dir.path().as_os_str().as_encoded_bytes())?;
+    let config = std::ffi::CString::new(serde_json::to_string(&Network::default())?)?;
     let open = || {
         let mut out = [0; 128];
-        unsafe { funclash_open(root.as_ptr(), &[7; 32], -1, &mut out) }
+        unsafe { funclash_open(root.as_ptr(), &[7; 32], -1, config.as_ptr(), &mut out) }
             .then(|| CStr::from_bytes_until_nul(&out).unwrap().to_owned())
     };
     let first = open().context("start")?;

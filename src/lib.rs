@@ -14,7 +14,7 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 #[cfg(unix)]
 pub use funclash_service::OpenTunnel;
-use funclash_service::Service;
+use funclash_service::{Network, Service};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -69,7 +69,7 @@ pub async fn serve(
         root,
         web,
         listen,
-        port,
+        Network { port, ..Default::default() },
         None,
         None,
         #[cfg(unix)]
@@ -92,7 +92,7 @@ pub async fn managed(
         root,
         web,
         ([127, 0, 0, 1], 0).into(),
-        port,
+        Network { port, ..Default::default() },
         Some(ready),
         key,
         #[cfg(target_os = "android")]
@@ -107,7 +107,7 @@ async fn run(
     root: PathBuf,
     web: Option<PathBuf>,
     listen: SocketAddr,
-    port: u16,
+    network: Network,
     ready: Option<Ready>,
     key: Option<[u8; 32]>,
     #[cfg(unix)] tunnel: Option<OpenTunnel>,
@@ -141,9 +141,9 @@ async fn run(
     let listener = tokio::net::TcpListener::bind(listen).await?;
     #[cfg(unix)]
     let vpn = tunnel.is_some() && !cfg!(target_os = "android");
-    let host = Service::open(
+    let host = Service::open_network(
         root.clone(),
-        port,
+        network,
         key,
         #[cfg(unix)]
         tunnel,

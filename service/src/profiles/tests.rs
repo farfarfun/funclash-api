@@ -115,7 +115,7 @@ rule-providers:
 rules: ['RULE-SET,domains,Team', 'MATCH,DIRECT']
 "#,
     )?;
-    let engine = profile.engine("rule", 7890, false).await?;
+    let engine = profile.engine("rule", 7890, None).await?;
     assert_eq!(engine.selected("Team").as_deref(), Some("Office"));
     Ok(())
 }
@@ -267,7 +267,7 @@ async fn edits_are_ordered_versioned_and_survive_refresh() -> Result<()> {
     assert_eq!(config["rules"][0], "DOMAIN,local.test,DIRECT");
     assert_eq!(config["rules"][1], "IP-CIDR,192.0.2.0/24,Work,no-resolve");
     assert_eq!(config["rules"][3], "MATCH,Work");
-    refreshed.engine("rule", 7890, false).await?;
+    refreshed.engine("rule", 7890, None).await?;
     Ok(())
 }
 
@@ -618,6 +618,6 @@ async fn vpn_fd_handles_dns_reload_and_stop() -> Result<()> {
     service.vpn_network_changed().await;
     timeout(Duration::from_secs(1), service.vpn_ended()).await?;
     let restored = Profiles::load(&root, key).await?;
-    assert!(!restored.running && !restored.vpn);
+    assert!(!restored.running && restored.vpn.is_none());
     Ok(())
 }

@@ -224,24 +224,15 @@ impl Profile {
         }
     }
 
-    pub(super) async fn engine(&self, mode: &str, port: u16, vpn: bool) -> Result<Engine> {
+    pub(super) async fn engine(&self, mode: &str, port: u16, vpn: Option<Network>) -> Result<Engine> {
         let profile = self.clone();
         let mode = mode.to_owned();
         tokio::task::spawn_blocking(move || {
             let mut config = profile.config(&mode, port)?;
             if cfg!(target_os = "android") {
                 config["tun"] = json!({"enable":true,"stack":"mips","auto-route":true,"mtu":1400});
-            } else if vpn {
-                config["tun"] = json!({"enable":true,"stack":"mips","mtu":1400,
-                    "auto-route":false,"auto-detect-interface":false,
-                    "dns-hijack":["0.0.0.0:53","[::]:53"]});
-                config["ipv6"] = json!(true);
-                if config["dns"].is_null() {
-                    config["dns"] = json!({});
-                }
-                let dns = config["dns"].as_object_mut().context("invalid DNS")?;
-                dns.insert("enable".into(), json!(true));
-                dns.entry("fake-ip-range").or_insert(json!("198.18.0.1/16"));
+            } else if let Some(network) = vpn {
+                network.apply(&mut config)?;
             }
             let engine = Engine::from_yaml(&serde_json::to_string(&config)?)?;
             routing::restore(&profile.picks, |group, member| engine.select(group, member));
