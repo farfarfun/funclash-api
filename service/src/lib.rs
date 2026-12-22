@@ -171,6 +171,7 @@ impl Service {
                 } = &mut *state;
                 return match (activity, engine) {
                     (Some(activity), Some(engine)) => activity.rows(engine, args),
+                    _ if args["view"] == "live" && args["paged"] == true => Ok(json!({"rows":[],"next":null})),
                     _ => Ok(json!([])),
                 };
             }

@@ -47,6 +47,7 @@ fn connection(item: &Value) -> Value {
 
 #[derive(Default)]
 struct Live {
+    revision: String,
     at: Option<Instant>,
     totals: HashMap<String, (u64, u64)>,
     rows: Vec<Value>,
@@ -54,6 +55,7 @@ struct Live {
 
 impl Live {
     fn update(&mut self, snapshot: Value, now: Instant) {
+        self.revision = rand::random::<u64>().to_string();
         let elapsed = self.at.replace(now).map(|at| now.duration_since(at).as_secs_f64());
         let previous = std::mem::take(&mut self.totals);
         self.rows.clear();
@@ -77,6 +79,40 @@ impl Live {
                 .saturating_add(row[b].as_u64().unwrap_or_default());
             std::cmp::Reverse((total("uploadSpeed", "downloadSpeed"), total("up", "down")))
         });
+    }
+
+    fn search(&self, args: &Value) -> Result<Value> {
+        if let Some(token) = args.get("snapshot") {
+            ensure!(token.as_str() == Some(self.revision.as_str()), "stale connection snapshot");
+        }
+        let query = args["query"].as_str().unwrap_or_default();
+        ensure!(query.len() <= 512, "query too long");
+        let text = query.to_lowercase();
+        let terms: Vec<_> = text.split_whitespace().collect();
+        let offset = args["cursor"].as_u64().unwrap_or_default();
+        ensure!(offset <= self.rows.len() as u64, "invalid cursor");
+        let mut rows = Vec::new();
+        let mut next = None;
+        for (index, row) in self.rows.iter().enumerate().skip(offset as usize) {
+            if !terms.is_empty() {
+                let fields = format!("{}\n{}\n{}\n{}",
+                    row["host"].as_str().unwrap_or_default(),
+                    row["type"].as_str().unwrap_or_default(),
+                    row["route"].as_str().unwrap_or_default(),
+                    row["port"].as_str().map(str::to_owned)
+                        .or_else(|| row["port"].as_u64().map(|n| n.to_string())).unwrap_or_default());
+                let fields = fields.to_lowercase();
+                if !terms.iter().all(|term| fields.contains(*term)) {
+                    continue;
+                }
+            }
+            if rows.len() == 200 {
+                next = Some(index);
+                break;
+            }
+            rows.push(row);
+        }
+        Ok(json!({"snapshot":self.revision,"rows":rows,"next":next}))
     }
 }
 
@@ -137,8 +173,11 @@ impl Activity {
         let view = args.as_str().or_else(|| args["view"].as_str()).context("invalid view")?;
         Ok(match view {
             "live" if args.is_object() => {
-                if self.live.at.is_none_or(|time| time.elapsed() >= Duration::from_millis(500)) {
+                if args.get("snapshot").is_none() && self.live.at.is_none_or(|time| time.elapsed() >= Duration::from_millis(500)) {
                     self.live.update(engine.connections(), Instant::now());
+                }
+                if args["paged"] == true {
+                    return self.live.search(args);
                 }
                 page(self.live.rows.iter(), args, 200)
             }
@@ -200,6 +239,41 @@ mod tests {
         let result = recent(&rows, &json!({"query":"NXdomain EXAMPLE","offset":1,"limit":1}))?;
         assert_eq!(result, json!([rows[2]]));
         assert!(recent(&rows, &json!({"query":"a".repeat(513)})).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn live_search_uses_one_snapshot_and_filters_before_the_page_limit() -> Result<()> {
+        for count in [0, 200, 201, 1000] {
+            let mut live = Live::default();
+            let rows: Vec<_> = (0..count).map(|i| json!({
+                "id":i.to_string(), "metadata":{"host":format!("host-{i}.test"),
+                "destinationPort":443, "network":"TCP"}, "chains":["Proxy"]
+            })).collect();
+            live.update(json!({"connections":rows}), Instant::now());
+            let mut args = json!({"query":"tcp 443 PROXY"});
+            let mut seen = 0;
+            loop {
+                let result = live.search(&args)?;
+                let page = result["rows"].as_array().unwrap();
+                assert!(page.len() <= 200);
+                for item in page {
+                    assert_eq!(item["id"], seen.to_string());
+                    seen += 1;
+                }
+                args["snapshot"] = result["snapshot"].clone();
+                if result["next"].is_null() { break; }
+                args["cursor"] = result["next"].clone();
+            }
+            assert_eq!(seen, count);
+            if count > 200 {
+                let result = live.search(&json!({"query":"HOST-200.test 443"}))?;
+                assert_eq!(result["rows"][0]["id"], "200");
+            }
+            assert!(live.search(&json!({"query":"a".repeat(513)})).is_err());
+            live.update(json!({"connections":[]}), Instant::now());
+            assert!(live.search(&args).is_err());
+        }
         Ok(())
     }
 
