@@ -1,4 +1,5 @@
 use super::*;
+use std::os::fd::BorrowedFd;
 use std::{ffi::CStr, os::raw::c_char, sync::Mutex, thread};
 use tokio::sync::oneshot;
 
@@ -10,7 +11,7 @@ struct Host {
 static HOST: Mutex<Option<Host>> = Mutex::new(None);
 
 impl Host {
-    fn start(root: PathBuf, key: [u8; 32]) -> Result<(Self, String)> {
+    fn start(root: PathBuf, key: [u8; 32], tunnel: Option<OpenTunnel>) -> Result<(Self, String)> {
         let (stop, stopped) = oneshot::channel();
         let (ready, address) = oneshot::channel();
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -20,7 +21,7 @@ impl Host {
         let worker = thread::Builder::new().spawn(move || {
             runtime.block_on(async {
                 tokio::select! {
-                    _ = managed(root, None, 7890, ready, Some(key)) => (),
+                    _ = run(root, None, ([127,0,0,1],0).into(), 7890, Some(ready), Some(key), tunnel) => (),
                     _ = stopped => (),
                 }
             });
@@ -46,6 +47,7 @@ impl Host {
 unsafe extern "C" fn funclash_open(
     root: *const c_char,
     key: *const [u8; 32],
+    fd: i32,
     out: *mut [u8; 128],
 ) -> bool {
     if root.is_null() || key.is_null() || out.is_null() {
@@ -61,7 +63,17 @@ unsafe extern "C" fn funclash_open(
         return false;
     }
     slot.take();
-    let Ok((host, link)) = Host::start(path.into(), unsafe { *key }) else {
+    let tunnel: Option<OpenTunnel> = match fd {
+        -1 => None,
+        3.. => {
+            let Ok(owned) = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned() else {
+                return false;
+            };
+            Some(Arc::new(move |_| Ok(owned.try_clone()?)))
+        }
+        _ => return false,
+    };
+    let Ok((host, link)) = Host::start(path.into(), unsafe { *key }, tunnel) else {
         return false;
     };
     if link.len() >= 128 {
@@ -84,13 +96,47 @@ extern "C" fn funclash_close() {
     }
 }
 
+#[unsafe(no_mangle)]
+extern "C" fn funclash_alive() -> bool {
+    HOST.lock()
+        .is_ok_and(|slot| slot.as_ref().is_some_and(|h| !h.worker.is_finished()))
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn funclash_vpn_panel(root: *const c_char, out: *mut [u8; 128]) -> bool {
+    use std::{io::Read, os::unix::net::UnixStream};
+    if root.is_null() || out.is_null() {
+        return false;
+    }
+    let Ok(path) = unsafe { CStr::from_ptr(root) }.to_str() else {
+        return false;
+    };
+    let Ok(socket) = UnixStream::connect(Path::new(path).join(".vpn.sock")) else {
+        return false;
+    };
+    let mut data = Vec::new();
+    if socket
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .is_err()
+        || socket.take(128).read_to_end(&mut data).is_err()
+        || data.is_empty()
+        || data.len() >= 128
+    {
+        return false;
+    }
+    let buffer = unsafe { &mut *out };
+    buffer[..data.len()].copy_from_slice(&data);
+    buffer[data.len()] = 0;
+    true
+}
+
 #[test]
 fn local_panel_rotates_credentials_and_releases_directory() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = std::ffi::CString::new(dir.path().as_os_str().as_encoded_bytes())?;
     let open = || {
         let mut out = [0; 128];
-        unsafe { funclash_open(root.as_ptr(), &[7; 32], &mut out) }
+        unsafe { funclash_open(root.as_ptr(), &[7; 32], -1, &mut out) }
             .then(|| CStr::from_bytes_until_nul(&out).unwrap().to_owned())
     };
     let first = open().context("start")?;

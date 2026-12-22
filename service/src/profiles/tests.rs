@@ -56,7 +56,10 @@ fn default_group_avoids_node_names_and_matches_the_generated_rule() -> Result<()
     let config = profile.config("rule", 7890)?;
     assert_eq!(config["rules"][0], "MATCH,Proxy-2");
     let engine = Engine::from_yaml(&config.to_string())?;
-    assert_eq!(profile.proxies(&engine)["all"], json!(["GLOBAL", "Proxy-2"]));
+    assert_eq!(
+        profile.proxies(&engine)["all"],
+        json!(["GLOBAL", "Proxy-2"])
+    );
     assert_eq!(engine.selected("Proxy-2").as_deref(), Some("Proxy"));
     Ok(())
 }
@@ -112,7 +115,7 @@ rule-providers:
 rules: ['RULE-SET,domains,Team', 'MATCH,DIRECT']
 "#,
     )?;
-    let engine = profile.engine("rule", 7890).await?;
+    let engine = profile.engine("rule", 7890, false).await?;
     assert_eq!(engine.selected("Team").as_deref(), Some("Office"));
     Ok(())
 }
@@ -149,7 +152,7 @@ async fn picks_survive_restart_and_invalid_refresh() -> Result<()> {
             root.path().to_owned(),
             7890,
             [7; 32],
-            #[cfg(target_os = "android")]
+            #[cfg(unix)]
             None,
         )
     };
@@ -167,14 +170,27 @@ async fn picks_survive_restart_and_invalid_refresh() -> Result<()> {
         .await?;
     let id = service.updates.borrow()["active"].clone();
     let mut probes = json!({"profileId":id, "nodes":["absent", "absent"]});
-    assert_eq!(service.call("panel.delays", &probes).await?, json!({"absent":null}));
+    assert_eq!(
+        service.call("panel.delays", &probes).await?,
+        json!({"absent":null})
+    );
     probes["details"] = json!(true);
-    assert_eq!(service.call("panel.delays", &probes).await?, json!({"absent":-2}));
-    probes["nodes"] = json!(["a","b","c","d","e","f","g"]);
+    assert_eq!(
+        service.call("panel.delays", &probes).await?,
+        json!({"absent":-2})
+    );
+    probes["nodes"] = json!(["a", "b", "c", "d", "e", "f", "g"]);
     assert!(service.call("panel.delays", &probes).await.is_err());
-    let history = service.call("getTotalTraffic", &json!({"history":false})).await?;
+    let history = service
+        .call("getTotalTraffic", &json!({"history":false}))
+        .await?;
     assert_eq!(history, json!([]));
-    assert!(service.call("getTotalTraffic", &json!({"history":true})).await.is_err());
+    assert!(
+        service
+            .call("getTotalTraffic", &json!({"history":true}))
+            .await
+            .is_err()
+    );
     let groups = service.call("getProxies", &Value::Null).await?;
     assert_eq!(groups["all"], json!(["GLOBAL", "Work", "Auto", "Backup"]));
     service
@@ -203,11 +219,24 @@ async fn picks_survive_restart_and_invalid_refresh() -> Result<()> {
     let summary = service.updates.borrow()["profiles"][0].clone();
     assert_eq!(summary["canRollback"], true);
     let stale = json!({"profileId":id, "updated":0});
-    assert!(service.call("panel.rollbackSubscription", &stale).await.is_err());
+    assert!(
+        service
+            .call("panel.rollbackSubscription", &stale)
+            .await
+            .is_err()
+    );
     let restore = json!({"profileId":id, "updated":summary["updated"]});
     service.call("panel.rollbackSubscription", &restore).await?;
-    assert_eq!(service.updates.borrow()["profiles"][0]["canRollback"], false);
-    assert!(service.call("panel.rollbackSubscription", &restore).await.is_err());
+    assert_eq!(
+        service.updates.borrow()["profiles"][0]["canRollback"],
+        false
+    );
+    assert!(
+        service
+            .call("panel.rollbackSubscription", &restore)
+            .await
+            .is_err()
+    );
     drop(service);
     let restored = open().await?;
     assert_eq!(
@@ -238,15 +267,19 @@ async fn edits_are_ordered_versioned_and_survive_refresh() -> Result<()> {
     assert_eq!(config["rules"][0], "DOMAIN,local.test,DIRECT");
     assert_eq!(config["rules"][1], "IP-CIDR,192.0.2.0/24,Work,no-resolve");
     assert_eq!(config["rules"][3], "MATCH,Work");
-    refreshed.engine("rule", 7890).await?;
+    refreshed.engine("rule", 7890, false).await?;
     Ok(())
 }
 
 #[test]
 fn overrides_only_replace_policy_targets_and_keep_the_original_rules() -> Result<()> {
     let mut profile = profile(YAML)?;
-    Arc::make_mut(&mut profile.routing)["rules"] =
-        json!(["MATCH,first", " match , Work ,extra", "MATCH, ", "DOMAIN,x,DIRECT"]);
+    Arc::make_mut(&mut profile.routing)["rules"] = json!([
+        "MATCH,first",
+        " match , Work ,extra",
+        "MATCH, ",
+        "DOMAIN,x,DIRECT"
+    ]);
     let edit = json!({"revision":0,"rules":[
         "IP-CIDR,MATCH, match ,src,no-resolve",
         "SUB-RULE,(NETWORK,TCP),MATCH",
@@ -259,7 +292,10 @@ fn overrides_only_replace_policy_targets_and_keep_the_original_rules() -> Result
     let config = profile.config("rule", 7890)?;
     assert_eq!(config["rules"][0], "IP-CIDR,MATCH,Work,src,no-resolve");
     assert_eq!(config["rules"][1], "SUB-RULE,(NETWORK,TCP),MATCH");
-    assert_eq!(config["rules"][2], "AND,((NETWORK,TCP),(DOMAIN,MATCH)),Work");
+    assert_eq!(
+        config["rules"][2],
+        "AND,((NETWORK,TCP),(DOMAIN,MATCH)),Work"
+    );
     assert_eq!(config["rules"][3], "DOMAIN-REGEX,^a{1,3}$,Work");
     assert_eq!(config["rules"][4], "DOMAIN,MATCH,DIRECT");
     assert_eq!(config["rules"][5], "MATCH,Work");
@@ -268,7 +304,10 @@ fn overrides_only_replace_policy_targets_and_keep_the_original_rules() -> Result
     Arc::make_mut(&mut profile.routing)["rules"] = json!(["DOMAIN,x,DIRECT"]);
     assert!(profile.config("rule", 7890).is_err());
     profile.set_rules(&json!({"revision":1,"rules":["DOMAIN,MATCH,DIRECT"]}))?;
-    assert_eq!(profile.config("rule", 7890)?["rules"][0], "DOMAIN,MATCH,DIRECT");
+    assert_eq!(
+        profile.config("rule", 7890)?["rules"][0],
+        "DOMAIN,MATCH,DIRECT"
+    );
     Ok(())
 }
 
@@ -301,7 +340,7 @@ async fn provider_snapshots_survive_failed_refresh_and_offline_restart() -> Resu
             root.path().to_owned(),
             7890,
             [9; 32],
-            #[cfg(target_os = "android")]
+            #[cfg(unix)]
             None,
         )
     };
@@ -386,7 +425,7 @@ async fn refresh_one_provider_keeps_siblings_and_rejects_stale_requests() -> Res
             root.path().to_owned(),
             7890,
             [4; 32],
-            #[cfg(target_os = "android")]
+            #[cfg(unix)]
             None,
         )
     };
@@ -482,12 +521,18 @@ async fn refresh_probe_and_switch_release_subscribers_and_slots() -> Result<()> 
         root.path().to_owned(),
         7890,
         [7; 32],
-        #[cfg(target_os = "android")]
+        #[cfg(unix)]
         None,
-    ).await?;
+    )
+    .await?;
     let (url, server) = serve(|_| [(); 18].map(|_| YAML.to_owned())).await?;
     for suffix in ["a", "b"] {
-        service.call("panel.importSubscription", &json!({"url":format!("{url}/{suffix}")})).await?;
+        service
+            .call(
+                "panel.importSubscription",
+                &json!({"url":format!("{url}/{suffix}")}),
+            )
+            .await?;
     }
     let profiles = service.updates.borrow()["profiles"].clone();
     let slots = service.probe_slots.available_permits();
@@ -495,7 +540,9 @@ async fn refresh_probe_and_switch_release_subscribers_and_slots() -> Result<()> 
         let active = service.updates.borrow()["active"].clone();
         let next = &profiles[(round + 1) % 2]["id"];
         assert_ne!(next, &active);
-        let watchers: Vec<_> = (0..64).map(|_| (service.updates(), service.traffic())).collect();
+        let watchers: Vec<_> = (0..64)
+            .map(|_| (service.updates(), service.traffic()))
+            .collect();
         let args = json!({"profileId":active,"nodes":["Tokyo"],"details":true,"timeout":200});
         let (probe, refresh, switch) = tokio::join!(
             biased;
@@ -514,5 +561,61 @@ async fn refresh_probe_and_switch_release_subscribers_and_slots() -> Result<()> 
     }
     server.await??;
     assert_eq!(Arc::strong_count(&service), 1);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn vpn_fd_handles_dns_reload_and_stop() -> Result<()> {
+    use std::os::unix::net::UnixDatagram;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().to_owned();
+    let key = [9; 32];
+    let mut data = Profiles::load(&root, key).await?;
+    let (fd, peer) = UnixDatagram::pair()?;
+    peer.set_nonblocking(true)?;
+    let peer = tokio::net::UnixDatagram::from_std(peer)?;
+    let tunnel: OpenTunnel = Arc::new(move |_| Ok(fd.try_clone()?.into()));
+    assert!(
+        Service::open(root.clone(), 0, key, Some(tunnel.clone()))
+            .await
+            .is_err()
+    );
+    data.insert(profile(&YAML.replace(
+        "enable: true, listen:",
+        "enable: true, enhanced-mode: fake-ip, listen:",
+    ))?)?;
+    data.stage(root.clone(), key)
+        .await?
+        .persist(root.join("profiles.enc"))?;
+    let service = Service::open(root.clone(), 0, key, Some(tunnel)).await?;
+    let query: &[u8] = b"\x00\x7b\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x06sample\x07example\x00\x00\x01\x00\x01";
+    let mut packet = vec![
+        69, 0, 0, 60, 0, 0, 0, 0, 64, 17, 0, 0, 198, 18, 0, 1, 198, 18, 0, 2, 13, 128, 0, 53, 0,
+        40, 0, 0,
+    ];
+    packet.extend_from_slice(query);
+    assert_eq!(packet.len(), 60);
+    let sum: u32 = packet[..20]
+        .chunks_exact(2)
+        .map(|p| u16::from_be_bytes([p[0], p[1]]) as u32)
+        .sum();
+    packet[10..12].copy_from_slice(&(!((sum >> 16) + (sum & 65535)) as u16).to_be_bytes());
+    for reload in [false, true] {
+        if reload {
+            service.call("panel.setMode", &json!("global")).await?;
+        }
+        peer.send(&packet).await?;
+        let mut response = [0; 1400];
+        let n = timeout(Duration::from_secs(3), peer.recv(&mut response)).await??;
+        assert!(n > 40);
+        assert_eq!(&response[12..20], &[198, 18, 0, 2, 198, 18, 0, 1]);
+        assert_eq!(&response[28..30], &[0, 123]);
+        assert_ne!(response[30] & 128, 0);
+    }
+    service.call("panel.setRunning", &json!(false)).await?;
+    timeout(Duration::from_secs(1), service.vpn_ended()).await?;
+    let restored = Profiles::load(&root, key).await?;
+    assert!(!restored.running && !restored.vpn);
     Ok(())
 }

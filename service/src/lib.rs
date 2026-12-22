@@ -25,11 +25,11 @@ fn string(value: &Value) -> Result<&str> {
     value.as_str().context("invalid_arguments")
 }
 
-#[cfg(target_os = "android")]
+#[cfg(unix)]
 pub type OpenTunnel = Arc<dyn Fn(&Engine) -> Result<std::os::fd::OwnedFd> + Send + Sync>;
 
 struct State {
-    #[cfg(target_os = "android")]
+    #[cfg(unix)]
     tunnel: Option<OpenTunnel>,
     data: Profiles,
     engine: Option<Engine>,
@@ -49,7 +49,7 @@ impl State {
             match self.listener.as_mut() {
                 Some(listener) => listener.reload(next).await?,
                 None => {
-                    #[cfg(target_os = "android")]
+                    #[cfg(unix)]
                     if let Some(open) = &self.tunnel {
                         let fd = open(&next)?;
                         self.listener = Some(next.start_with_tun_fd(fd).await?);
@@ -111,12 +111,18 @@ impl Service {
         root: PathBuf,
         port: u16,
         key: vault::Key,
-        #[cfg(target_os = "android")] tunnel: Option<OpenTunnel>,
+        #[cfg(unix)] tunnel: Option<OpenTunnel>,
     ) -> Result<Arc<Self>> {
-        let data = Profiles::load(&root, key).await?;
+        let mut data = Profiles::load(&root, key).await?;
+        #[cfg(unix)]
+        if tunnel.is_some() && !cfg!(target_os = "android") {
+            ensure!(data.active.is_some(), "import a subscription first");
+            data.vpn = true;
+            data.running = true;
+        }
         let engine = data.engine(port).await?;
         let mut state = State {
-            #[cfg(target_os = "android")]
+            #[cfg(unix)]
             tunnel,
             data,
             engine,
@@ -127,6 +133,7 @@ impl Service {
         if state.data.running {
             match state.activate(state.engine.clone(), true).await {
                 Ok(()) => state.data.started = Some(now()),
+                Err(error) if state.data.vpn => return Err(error),
                 Err(_) => {
                     eprintln!(
                         "Could not restore the proxy listener. Check the proxy port and start it from the panel."
@@ -434,6 +441,18 @@ impl Service {
         state.data = next;
         self.updates.send_replace(state.data.snapshot());
         Ok(())
+    }
+
+    #[cfg(unix)]
+    pub async fn vpn_ended(&self) {
+        loop {
+            let state = self.state.lock().await;
+            if state.listener.as_ref().is_none_or(Running::is_finished) {
+                return;
+            }
+            drop(state);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
     }
 
     pub async fn sample(&self) {

@@ -188,6 +188,8 @@ pub(super) struct Profiles {
     pub mode: String,
     pub running: bool,
     #[serde(skip)]
+    pub vpn: bool,
+    #[serde(skip)]
     pub started: Option<u64>,
 }
 
@@ -196,7 +198,7 @@ impl Profiles {
         let Some(id) = self.active.as_deref() else {
             return Ok(None);
         };
-        Ok(Some(self.get(id)?.engine(&self.mode, port).await?))
+        Ok(Some(self.get(id)?.engine(&self.mode, port, self.vpn).await?))
     }
 
     pub async fn prepare(
@@ -222,7 +224,7 @@ impl Profiles {
             if !(changed || selected && reload) {
                 continue;
             }
-            let engine = profile.engine(&self.mode, port).await?;
+            let engine = profile.engine(&self.mode, port, self.vpn).await?;
             if let Some(picks) = profile.picks.as_object_mut() {
                 picks.retain(|group, member| {
                     engine.selected(group).is_some_and(|name| member == &name)
@@ -262,6 +264,7 @@ impl Profiles {
             active: None,
             mode: "rule".into(),
             running: false,
+            vpn: false,
             started: None,
         })
     }
@@ -307,7 +310,10 @@ impl Profiles {
     }
 
     pub async fn stage(&self, root: PathBuf, key: vault::Key) -> Result<tempfile::NamedTempFile> {
-        let data = self.clone();
+        let mut data = self.clone();
+        if data.vpn {
+            data.running = false;
+        }
         tokio::task::spawn_blocking(move || {
             let mut file = tempfile::NamedTempFile::new_in(root)?;
             file.write_all(&vault::seal(

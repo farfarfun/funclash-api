@@ -12,7 +12,7 @@ use axum::{
     routing::get,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-#[cfg(target_os = "android")]
+#[cfg(unix)]
 pub use funclash_service::OpenTunnel;
 use funclash_service::Service;
 use serde_json::{Value, json};
@@ -69,7 +69,7 @@ pub async fn serve(
         port,
         None,
         None,
-        #[cfg(target_os = "android")]
+        #[cfg(unix)]
         None,
     )
     .await
@@ -94,6 +94,8 @@ pub async fn managed(
         key,
         #[cfg(target_os = "android")]
         Some(tunnel),
+        #[cfg(all(unix, not(target_os = "android")))]
+        None,
     )
     .await
 }
@@ -105,7 +107,7 @@ async fn run(
     port: u16,
     ready: Option<Ready>,
     key: Option<[u8; 32]>,
-    #[cfg(target_os = "android")] tunnel: Option<OpenTunnel>,
+    #[cfg(unix)] tunnel: Option<OpenTunnel>,
 ) -> Result<()> {
     let mut directory = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -134,23 +136,31 @@ async fn run(
         None => keys::load(&root, web.as_deref())?,
     };
     let listener = tokio::net::TcpListener::bind(listen).await?;
+    #[cfg(unix)]
+    let vpn = tunnel.is_some() && !cfg!(target_os = "android");
     let host = Service::open(
         root.clone(),
         port,
         key,
-        #[cfg(target_os = "android")]
+        #[cfg(unix)]
         tunnel,
     )
     .await?;
+    #[cfg(unix)]
+    let vpn_socket = if vpn {
+        let path = root.join(".vpn.sock");
+        if path.try_exists()? {
+            fs::remove_file(&path)?;
+        }
+        Some(tokio::net::UnixListener::bind(path)?)
+    } else {
+        None
+    };
+    let addr = listener.local_addr()?;
+    let link = format!("http://{addr}/#token={}", access.owner());
     if let Some(sender) = ready {
-        let addr = listener.local_addr()?;
         ensure!(
-            sender
-                .send((
-                    format!("http://{addr}/#token={}", access.owner()),
-                    access.clone()
-                ))
-                .is_ok(),
+            sender.send((link.clone(), access.clone())).is_ok(),
             "host closed"
         );
     } else {
@@ -162,6 +172,21 @@ async fn run(
     let app = app.with_state((host.clone(), access));
     tokio::select! {
         result=axum::serve(listener,app).into_future()=> result?,
+        _=async {
+            #[cfg(unix)]
+            if let Some(socket) = vpn_socket {
+                return tokio::select! {
+                    _ = host.vpn_ended() => (),
+                    _ = async {
+                        use tokio::io::AsyncWriteExt;
+                        while let Ok((mut client, _)) = socket.accept().await {
+                            let _ = timeout(Duration::from_secs(1), client.write_all(link.as_bytes())).await;
+                        }
+                    } => (),
+                };
+            }
+            std::future::pending::<()>().await
+        }=>{},
         _=host.sample()=>{},
         _=host.refresh()=>{},
         _=host.sync_subscriptions()=>{},

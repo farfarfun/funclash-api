@@ -235,7 +235,7 @@ mod tests {
             root.path().to_owned(),
             7890,
             [7; 32],
-            #[cfg(target_os = "android")]
+            #[cfg(unix)]
             None,
         )
         .await?;
