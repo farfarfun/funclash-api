@@ -144,8 +144,69 @@ pub fn read_mapping(text: &str) -> Result<Value> {
     Ok(value)
 }
 
-pub fn snapshot(mut response: Value, args: &Value) -> Result<Value> {
+#[derive(Default)]
+pub struct ProxyCache(std::sync::Mutex<Option<Topology>>);
+
+struct Topology {
+    generation: u64,
+    revision: String,
+    selectors: Vec<String>,
+}
+
+impl ProxyCache {
+    pub fn delta(
+        &self,
+        generation: u64,
+        args: &Value,
+        selected: impl Fn(&str) -> Option<String>,
+    ) -> Option<Value> {
+        if args["compact"] != true {
+            return None;
+        }
+        let cache = self.0.lock().unwrap();
+        let topology = cache.as_ref()?;
+        if generation != topology.generation || args["revision"] != topology.revision {
+            return None;
+        }
+        let mut picks = json!({});
+        for name in &topology.selectors {
+            picks[name] = selected(name)?.into();
+        }
+        let selection = digest(&picks).ok()?;
+        Some(changes(args, &topology.revision, selection, picks))
+    }
+
+    pub fn snapshot(&self, generation: u64, response: Value, args: &Value) -> Result<Value> {
+        compact(response, args, |revision, picks| {
+            *self.0.lock().unwrap() = Some(Topology {
+                generation,
+                revision: revision.to_owned(),
+                selectors: picks.as_object().unwrap().keys().cloned().collect(),
+            });
+        })
+    }
+}
+
+fn digest(data: &Value) -> Result<String> {
     use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    serde_json::to_writer(&mut digest, data)?;
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+fn changes(args: &Value, revision: &str, selection: String, picks: Value) -> Value {
+    if args["selectionRevision"] == selection {
+        json!({"revision":revision,"selectionRevision":selection,"unchanged":true})
+    } else {
+        json!({"revision":revision,"selectionRevision":selection,"selections":picks})
+    }
+}
+
+pub fn snapshot(response: Value, args: &Value) -> Result<Value> {
+    compact(response, args, |_, _| {})
+}
+
+fn compact(mut response: Value, args: &Value, remember: impl FnOnce(&str, &Value)) -> Result<Value> {
     if args["compact"] != true {
         return Ok(response);
     }
@@ -159,17 +220,11 @@ pub fn snapshot(mut response: Value, args: &Value) -> Result<Value> {
             "name" | "type" | "all" | "hidden" | "icon" | "testUrl"
         ));
     }
-    let mut digest = Sha256::new();
-    serde_json::to_writer(&mut digest, &response)?;
-    let revision = format!("{:x}", digest.finalize());
-    let mut digest = Sha256::new();
-    serde_json::to_writer(&mut digest, &picks)?;
-    let selection = format!("{:x}", digest.finalize());
+    let revision = digest(&response)?;
+    let selection = digest(&picks)?;
+    remember(&revision, &picks);
     if args["revision"] == revision {
-        if args["selectionRevision"] == selection {
-            return Ok(json!({"revision":revision,"selectionRevision":selection,"unchanged":true}));
-        }
-        return Ok(json!({"revision":revision,"selectionRevision":selection,"selections":picks}));
+        return Ok(changes(args, &revision, selection, picks));
     }
     response["revision"] = revision.into();
     response["selectionRevision"] = selection.into();
@@ -192,10 +247,21 @@ mod snapshot_tests {
         }
         nodes["A"] = json!({"name":"A", "type":"Selector", "all":names, "now":"node-0"});
         let mut full = json!({"all":["A"], "proxies":nodes});
-        let first = snapshot(full.clone(), &json!({"compact":true}))?;
+        let cache = ProxyCache::default();
+        let first = cache.snapshot(1, full.clone(), &json!({"compact":true}))?;
+        let request = json!({"compact":true, "revision":first["revision"],
+            "selectionRevision":first["selectionRevision"]});
+        let same = cache.delta(1, &request, |name| {
+            assert_eq!(name, "A");
+            Some("node-0".into())
+        }).unwrap();
+        assert_eq!(same["unchanged"], true);
+        assert!(cache.delta(2, &request, |_| unreachable!()).is_none());
+        assert!(cache.delta(1, &Value::Null, |_| unreachable!()).is_none());
         full["proxies"]["A"]["now"] = "node-19999".into();
         let delta = snapshot(full, &json!({"compact":true, "revision":first["revision"]}))?;
         assert_eq!(delta["selections"]["A"], "node-19999");
+        assert_eq!(cache.delta(1, &request, |_| Some("node-19999".into())).unwrap(), delta);
         assert!(serde_json::to_vec(&first)?.len() > 1_000_000);
         let unchanged = snapshot(json!({"all":first["all"],"proxies":first["proxies"]}), &json!({
             "compact":true, "revision":first["revision"], "selectionRevision":first["selectionRevision"]

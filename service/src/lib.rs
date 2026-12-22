@@ -89,6 +89,7 @@ pub struct Service {
     client: Engine,
     key: vault::Key,
     state: Mutex<State>,
+    proxies: routing::ProxyCache,
     dav_client: reqwest::Client,
     dav_lock: Mutex<()>,
     probe_slots: tokio::sync::Semaphore,
@@ -139,6 +140,7 @@ impl Service {
             key,
             client: Engine::from_yaml("rules: ['MATCH,DIRECT']")?,
             state: Mutex::new(state),
+            proxies: Default::default(),
             dav_client: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .no_proxy()
@@ -206,8 +208,17 @@ impl Service {
                 return Ok(self.state.lock().await.data.get(string(args)?)?.rules());
             }
             "getProxies" => {
-                let response = self.state.lock().await.proxies();
-                return routing::snapshot(response, args);
+                let state = self.state.lock().await;
+                let Some(engine) = &state.engine else {
+                    return routing::snapshot(state.proxies(), args);
+                };
+                let generation = engine.proxy_revision();
+                if let Some(delta) = self.proxies.delta(generation, args, |name| engine.selected(name)) {
+                    return Ok(delta);
+                }
+                let response = state.proxies();
+                drop(state);
+                return self.proxies.snapshot(generation, response, args);
             }
             _ => {}
         }
