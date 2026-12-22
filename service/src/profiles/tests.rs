@@ -605,6 +605,7 @@ async fn vpn_fd_handles_dns_reload_and_stop() -> Result<()> {
         if reload {
             service.call("panel.setMode", &json!("global")).await?;
         }
+        service.vpn_network_changed().await;
         peer.send(&packet).await?;
         let mut response = [0; 1400];
         let n = timeout(Duration::from_secs(3), peer.recv(&mut response)).await??;
@@ -614,6 +615,7 @@ async fn vpn_fd_handles_dns_reload_and_stop() -> Result<()> {
         assert_ne!(response[30] & 128, 0);
     }
     service.call("panel.setRunning", &json!(false)).await?;
+    service.vpn_network_changed().await;
     timeout(Duration::from_secs(1), service.vpn_ended()).await?;
     let restored = Profiles::load(&root, key).await?;
     assert!(!restored.running && !restored.vpn);

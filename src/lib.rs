@@ -34,6 +34,9 @@ mod harmony;
 mod keys;
 pub use access::Access;
 
+#[cfg(unix)]
+static NETWORK_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
 const PROTOCOL: u8 = 2;
 
 fn frame(payload: Value) -> String {
@@ -177,6 +180,12 @@ async fn run(
             if let Some(socket) = vpn_socket {
                 return tokio::select! {
                     _ = host.vpn_ended() => (),
+                    _ = async {
+                        loop {
+                            NETWORK_CHANGED.notified().await;
+                            host.vpn_network_changed().await;
+                        }
+                    } => (),
                     _ = async {
                         use tokio::io::AsyncWriteExt;
                         while let Ok((mut client, _)) = socket.accept().await {

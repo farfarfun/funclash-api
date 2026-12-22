@@ -444,6 +444,18 @@ impl Service {
     }
 
     #[cfg(unix)]
+    pub async fn vpn_network_changed(&self) {
+        let state = self.state.lock().await;
+        if state.tunnel.is_some()
+            && state.listener.as_ref().is_some_and(|l| !l.is_finished())
+            && let Some(engine) = &state.engine
+        {
+            engine.flush_dns();
+            engine.close_connections();
+        }
+    }
+
+    #[cfg(unix)]
     pub async fn vpn_ended(&self) {
         loop {
             let state = self.state.lock().await;

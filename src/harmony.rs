@@ -10,6 +10,12 @@ struct Host {
 
 static HOST: Mutex<Option<Host>> = Mutex::new(None);
 
+#[unsafe(no_mangle)]
+extern "C" fn funclash_network_changed() {
+    // Only the currently running VPN may receive this event.
+    NETWORK_CHANGED.notify_waiters();
+}
+
 impl Host {
     fn start(root: PathBuf, key: [u8; 32], tunnel: Option<OpenTunnel>) -> Result<(Self, String)> {
         let (stop, stopped) = oneshot::channel();
@@ -152,4 +158,16 @@ fn local_panel_rotates_credentials_and_releases_directory() -> Result<()> {
     );
     assert!(!dir.path().join("owner.token").exists());
     Ok(())
+}
+
+#[tokio::test]
+async fn handover_does_not_reach_a_later_session() {
+    let current = NETWORK_CHANGED.notified();
+    funclash_network_changed();
+    timeout(Duration::from_secs(1), current).await.unwrap();
+    assert!(
+        timeout(Duration::from_millis(20), NETWORK_CHANGED.notified())
+            .await
+            .is_err()
+    );
 }
