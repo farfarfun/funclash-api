@@ -281,7 +281,7 @@ fn push_list(list: &mut Vec<String>, value: &str, policy: bool) {
     }
 }
 
-fn push_rule_sets(sets: &mut Vec<String>, rule: &Value) {
+pub(crate) fn push_rule_sets(sets: &mut Vec<String>, rule: &Value) {
     match rule["ruleAction"].as_str() {
         Some("RULE_SET") => sets.extend(rule["ruleProvider"].as_str().map(str::to_owned)),
         Some("AND" | "OR" | "NOT" | "SUB_RULE") => {

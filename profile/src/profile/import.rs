@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 mod providers;
 mod references;
-pub(crate) use references::resolve;
+pub(crate) use references::{push_rule_sets, resolve};
 
 type Fields = Map<String, Value>;
 type Names = HashMap<String, String>;

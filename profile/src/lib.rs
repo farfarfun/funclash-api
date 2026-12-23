@@ -19,6 +19,7 @@ mod yaml;
 pub fn process_request(request: &str) -> Option<String> {
     let request: serde_json::Value = serde_json::from_str(request).ok()?;
     match request["op"].as_str()? {
+        "graph" => Some(profile::graph::check(&request)?.to_string()),
         "rules" => Some(profile::edit(&request)?.to_string()),
         "references" => Some(profile::resolve(&request)?.to_string()),
         "resource" => Some(resources::plan(&request)?.to_string()),

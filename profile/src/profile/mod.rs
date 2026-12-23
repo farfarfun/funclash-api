@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+pub(crate) mod graph;
 mod import;
 pub use import::plan_import;
 pub(crate) use import::resolve;

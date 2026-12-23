@@ -110,7 +110,7 @@ pub(crate) fn render(item: &Value) -> Option<String> {
     Some(line)
 }
 
-fn payload_error(item: &Value) -> Option<&'static str> {
+pub(super) fn payload_error(item: &Value) -> Option<&'static str> {
     let value = item["content"].as_str()?.trim();
     if value.is_empty() {
         return None;
