@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
-pub const PANEL_VERSION: u8 = 2;
+pub use funclash_profile::panel::PANEL_VERSION;
 
 pub fn string(value: &Value) -> Result<&str> {
     value.as_str().context("invalid_arguments")
