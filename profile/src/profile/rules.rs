@@ -57,10 +57,53 @@ pub fn prepend_rules(
     Ok(())
 }
 
-fn parse(line: &str, known: &[Value], strict: bool) -> Option<Value> {
+pub fn stored_rule(line: &str) -> Value {
+    parse(line, false).unwrap()
+}
+
+fn parse(line: &str, strict: bool) -> Option<Value> {
     let kind = line.split(',').next()?.trim().to_uppercase();
     let mut item = super::import::parse_rule(line);
-    if !known.iter().any(|k| k.as_str() == Some(kind.as_str())) {
+    if !matches!(
+        kind.as_str(),
+        "DOMAIN"
+            | "DOMAIN-SUFFIX"
+            | "DOMAIN-KEYWORD"
+            | "DOMAIN-REGEX"
+            | "DOMAIN-WILDCARD"
+            | "GEOSITE"
+            | "IP-CIDR"
+            | "IP-CIDR6"
+            | "IP-SUFFIX"
+            | "IP-ASN"
+            | "GEOIP"
+            | "SRC-GEOIP"
+            | "SRC-IP-ASN"
+            | "SRC-IP-CIDR"
+            | "SRC-IP-SUFFIX"
+            | "DST-PORT"
+            | "SRC-PORT"
+            | "IN-PORT"
+            | "IN-TYPE"
+            | "IN-USER"
+            | "IN-NAME"
+            | "REMATCH-NAME"
+            | "PROCESS-PATH"
+            | "PROCESS-PATH-REGEX"
+            | "PROCESS-PATH-WILDCARD"
+            | "PROCESS-NAME"
+            | "PROCESS-NAME-REGEX"
+            | "PROCESS-NAME-WILDCARD"
+            | "UID"
+            | "NETWORK"
+            | "DSCP"
+            | "RULE-SET"
+            | "AND"
+            | "OR"
+            | "NOT"
+            | "SUB-RULE"
+            | "MATCH"
+    ) {
         if strict {
             return None;
         }
@@ -202,14 +245,12 @@ pub(crate) fn edit(request: &Value) -> Option<Value> {
     use serde_json::json;
     use std::collections::{HashMap, VecDeque};
 
-    let known = || request["types"].as_array().map(Vec::as_slice);
     match request["action"].as_str()? {
         "parse" => {
-            let known = known()?;
             let items = request["lines"]
                 .as_array()?
                 .iter()
-                .map(|s| parse(s.as_str()?, known, false))
+                .map(|s| parse(s.as_str()?, false))
                 .collect::<Option<Vec<_>>>()?;
             Some(Value::Array(items))
         }
@@ -245,13 +286,12 @@ pub(crate) fn edit(request: &Value) -> Option<Value> {
                     .or_default()
                     .push_back(item["id"].as_i64()?);
             }
-            let known = known()?;
             let mut rules = Vec::new();
             for (index, input) in request["text"].as_str()?.lines().enumerate() {
                 let Some(value) = editor_text(input) else {
                     continue;
                 };
-                let Some(mut item) = parse(&value, known, true) else {
+                let Some(mut item) = parse(&value, true) else {
                     return Some(json!({"error":index+1}));
                 };
                 if let Some(id) = ids.get_mut(&render(&item)?).and_then(VecDeque::pop_front) {
@@ -273,7 +313,7 @@ mod editor_tests {
     #[test]
     fn editor_keeps_duplicate_ids_and_original_line_numbers() {
         let mut request = json!({
-            "action":"decode", "types":["DOMAIN","MATCH"],
+            "action":"decode",
             "previous":[{"id":4,"ruleAction":"MATCH","ruleTarget":"A"},{"id":9,"ruleAction":"MATCH","ruleTarget":"A"}],
             "text":"rules:\n- MATCH,A\n# comment\n- 'DOMAIN,it''s #1,B'\n- match,A"
         });

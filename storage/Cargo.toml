@@ -1,0 +1,15 @@
+[package]
+name = "funclash-storage"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[dependencies]
+funclash-profile = { path = "../profile" }
+rusqlite = { version = "0.38", features = ["bundled"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+flate2 = "1"
