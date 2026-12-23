@@ -101,6 +101,29 @@ pub fn write(db: &Connection, args: &Value) -> Result<Value> {
     let before = db.total_changes();
     let mut changes = Value::Null;
     match text(args, "op")? {
+        "confirmSelection" => {
+            let id = number(args, "id")?;
+            let group = text(args, "group")?;
+            let proxy = text(args, "proxy")?;
+            let mut profile = rows::query(db, "profiles", "id", &json!(id))?
+                .pop()
+                .ok_or(Error::InvalidQuery)?;
+            let picks = profile["selectedMap"]
+                .as_object_mut()
+                .ok_or(Error::InvalidQuery)?;
+            if group.is_empty() || args["active"] != id {
+                return Err(Error::InvalidQuery);
+            }
+            if proxy.is_empty() {
+                picks.remove(group);
+            } else {
+                picks.insert(group.to_string(), json!(proxy));
+            }
+            db.execute(
+                "UPDATE profiles SET selected_map=? WHERE id=?",
+                params![profile["selectedMap"].to_string(), id],
+            )?;
+        }
         "saveSubscription" => return crate::subscriptions::commit(db, args),
         "save" => {
             if args["followReferences"] == true {

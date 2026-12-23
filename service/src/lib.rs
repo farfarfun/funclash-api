@@ -232,7 +232,7 @@ impl Service {
                 ensure!(current.same_routing(&old), "stale provider");
                 let reload = reload && !current.same_config(&refreshed);
                 current.apply_provider(refreshed)?;
-                self.commit(&mut state, next, reload, None).await?;
+                self.commit(&mut state, next, reload).await?;
                 return Ok(json!(true));
             }
             "panel.getDnsOverrides" => {
@@ -312,7 +312,7 @@ impl Service {
             }
             current.label = label.into();
             current.settings = settings;
-            self.commit(&mut state, next, reload, None).await?;
+            self.commit(&mut state, next, reload).await?;
             return Ok(json!(true));
         }
 
@@ -364,13 +364,12 @@ impl Service {
                 || args
                     .as_str()
                     .is_some_and(|id| Some(id) == next.active.as_deref());
-            self.commit(&mut state, next, reload, None).await?;
+            self.commit(&mut state, next, reload).await?;
             return Ok(json!(true));
         }
         let mut state = self.state.lock().await;
         let current = &state.data;
         let mut next = current.clone();
-        let mut selection = None;
         let reload = match method {
             "panel.activateProfile" => {
                 next.active = Some(next.get(string(args)?)?.id.clone());
@@ -419,8 +418,28 @@ impl Service {
                 } else {
                     picks.insert(group.to_owned(), json!(proxy));
                 }
-                selection = Some((group, proxy));
-                false
+                let before = current.get(id)?.picks[group].as_str().unwrap_or_default();
+                let engine = state.engine.as_ref().context("missing active profile")?;
+                let mut staged = Some(next.stage(self.root.clone(), self.key).await?);
+                let outcome = funclash_profile::picks::select(
+                    current.active.as_deref(), id, group, before, proxy, |op, member| {
+                        std::future::ready(match op {
+                            "select" | "restore" if member.is_empty() => engine.clear_selection(group).is_ok(),
+                            "select" | "restore" => engine.select(group, member).is_ok(),
+                            "persist" => staged.take().is_some_and(|file| file.persist(self.root.join("profiles.enc")).is_ok()),
+                            _ => false,
+                        })
+                    },
+                ).await;
+                if outcome == "recoveryFailed" {
+                    let previous = state.data.engine(self.port).await?;
+                    let running = state.data.running;
+                    state.activate(previous, running).await?;
+                }
+                ensure!(outcome == "saved", "selection {outcome}");
+                state.data = next;
+                self.updates.send_replace(state.data.snapshot());
+                return Ok(json!(true));
             }
             "panel.setMode" => {
                 let mode = string(args)?;
@@ -439,7 +458,7 @@ impl Service {
             "panel.applyProfile" | "panel.restartCore" => true,
             _ => bail!("not_implemented"),
         };
-        self.commit(&mut state, next, reload, selection).await?;
+        self.commit(&mut state, next, reload).await?;
         Ok(json!(true))
     }
 
@@ -448,7 +467,6 @@ impl Service {
         state: &mut State,
         mut next: Profiles,
         reload: bool,
-        selection: Option<(&str, &str)>,
     ) -> Result<()> {
         let toggle = next.running != state.data.running;
         let reset_counters = reload && !(next.running && state.listener.is_some());
@@ -461,20 +479,10 @@ impl Service {
         if reload || toggle {
             let engine = if reload { prepared } else { previous.clone() };
             state.activate(engine, next.running).await?;
-        } else if let Some((group, proxy)) = selection {
-            let engine = state.engine.as_ref().context("missing active profile")?;
-            if proxy.is_empty() {
-                engine.clear_selection(group)?;
-            } else {
-                engine.select(group, proxy)?;
-            }
         }
         if let Err(error) = staged.persist(self.root.join("profiles.enc")) {
             if reload || toggle {
                 state.activate(previous, state.data.running).await?;
-            } else if selection.is_some() {
-                let engine = state.data.engine(self.port).await?;
-                state.activate(engine, state.data.running).await?;
             }
             return Err(error.error.into());
         }

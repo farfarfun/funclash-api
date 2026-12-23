@@ -41,6 +41,7 @@ struct State {
     epoch: u64,
     version: u64,
     picks: Value,
+    profile_id: Option<i64>,
     test_url: String,
     history: [traffic::History; 2],
     tasks: JoinSet<()>,
@@ -426,6 +427,7 @@ impl Core {
                     s.update_route(&self.tx, true);
                 }
                 result?;
+                s.profile_id = a["profile-id"].as_i64();
                 s.test_url = a["test-url"].as_str().unwrap_or_default().to_owned();
                 return Ok(json!(""));
             }
@@ -476,6 +478,7 @@ impl Core {
                 return self.proxies.snapshot(generation, response, a);
             }
             "changeProxy" => {
+                ensure!(s.profile_id == a["profile-id"].as_i64(), "inactive profile");
                 let (name, member) = (string(&a["group-name"])?, string(&a["proxy-name"])?);
                 let engine = s.engine()?;
                 let before = engine.selected(name);

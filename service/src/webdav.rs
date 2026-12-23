@@ -241,7 +241,7 @@ impl Service {
         let mut state = self.state.lock().await;
         let mut next = state.data.clone();
         next.webdav = settings;
-        self.commit(&mut state, next, false, None).await?;
+        self.commit(&mut state, next, false).await?;
         Ok(json!(true))
     }
 
@@ -289,7 +289,7 @@ impl Service {
             Ok(profiles) => profiles,
             Err(error) => {
                 if !data.webdav.as_ref().is_some_and(|d| d.failed) {
-                    self.commit(&mut state, next, false, None).await?;
+                    self.commit(&mut state, next, false).await?;
                 }
                 return Err(error);
             }
@@ -301,7 +301,7 @@ impl Service {
         }
         let reload = next.active != data.active;
         let added = next.profiles.len() - before;
-        self.commit(&mut state, next, reload, None).await?;
+        self.commit(&mut state, next, reload).await?;
         Ok(json!(added))
     }
 }
