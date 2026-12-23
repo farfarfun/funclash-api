@@ -1,3 +1,5 @@
+mod archive;
+pub use archive::archive;
 use rusqlite::Connection;
 use std::sync::Mutex;
 
