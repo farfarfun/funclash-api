@@ -9,5 +9,6 @@ rustup target add wasm32-unknown-unknown
 CARGO_PROFILE_RELEASE_STRIP=symbols CARGO_PROFILE_RELEASE_OPT_LEVEL=s \
   cargo rustc --locked --release --target wasm32-unknown-unknown --lib --crate-type cdylib
 cp target/wasm32-unknown-unknown/release/funclash_profile.wasm "$out/funclash-api.wasm"
-cp "$src/web/groups.js" "$out/"
+dart compile js -O2 --no-source-maps "$src/web/groups.dart" -o groups.js
+cp groups.js "$out/"
 node "$src/web/check.mjs" "$out"
