@@ -4,6 +4,7 @@ use rusqlite::Connection;
 use std::sync::Mutex;
 
 mod commands;
+mod contract;
 mod dav;
 pub use dav::DavRequest;
 mod legacy;
@@ -23,10 +24,13 @@ impl Store {
     }
 
     pub fn request(&self, request: &str) -> Result<String, String> {
-        let input: serde_json::Value =
+        let mut input: serde_json::Value =
             serde_json::from_str(request).map_err(|_| "invalid storage request")?;
+        let operation =
+            contract::Command::resolve(&mut input).ok_or("unknown storage operation")?;
         let mut db = self.0.lock().map_err(|_| "profile database unavailable")?;
-        let result = if let Some(command) = input.get("write") {
+        let result = if !operation.query() {
+            let command = &input;
             let tx = db
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(|_| "profile database busy")?;
@@ -35,7 +39,8 @@ impl Store {
                     return Err("local data changed".into());
                 }
             }
-            let result = commands::write(&tx, command).map_err(|_| "cannot save local data")?;
+            let result =
+                commands::write(&tx, &operation, command).map_err(|_| "cannot save local data")?;
             let mut files = recovery::Replacements::default();
             if matches!(command["op"].as_str(), Some("restore" | "import")) {
                 files
@@ -49,9 +54,9 @@ impl Store {
             }
             tx.commit().map_err(|_| "cannot commit local data")?;
             files.commit();
-            result
+            operation.response(result)
         } else {
-            commands::read(&db, &input).map_err(|_| "cannot read local data")?
+            commands::read(&db, &operation, &input).map_err(|_| "cannot read local data")?
         };
         Ok(result.to_string())
     }
@@ -78,43 +83,52 @@ mod tests {
         let store = Store::open(":memory:").unwrap();
         let revision = call(&store, json!({"op":"revision"}));
         let row = json!({"id":1,"label":"x","lastUpdateTime":123});
-        call(
-            &store,
-            json!({"write":{"op":"save","table":"scripts","rows":[row]}}),
-        );
-        let stale =
-            json!({"write":{"op":"remove","revision":revision,"table":"scripts","ids":[1]}});
+        call(&store, json!({"op":"saveScripts","rows":[row]}));
+        let stale = json!({"op":"removeScripts","revision":revision,"ids":[1]});
         assert!(store.request(&stale.to_string()).is_err());
-        let invalid = json!({"write":{"op":"replace","table":"scripts","rows":[{"id":2}]}});
+        let invalid = json!({"op":"replaceScripts","rows":[{"id":2}]});
         assert!(store.request(&invalid.to_string()).is_err());
         assert!(store
             .request(r#"{"op":"query","table":"scripts;DELETE FROM scripts"}"#)
             .is_err());
+        assert_eq!(call(&store, json!({"op":"listScripts"}))[0]["label"], "x");
+    }
+
+    #[test]
+    fn commands_own_cascades_and_reject_direct_table_access() {
+        let store = Store::open(":memory:").unwrap();
+        for request in [
+            json!({"op":"query","table":"profiles"}),
+            json!({"write":{"op":"remove","table":"profiles","ids":[]}}),
+            json!({"op":"listScripts","table":"profiles"}),
+            json!({"op":"listSecrets"}),
+        ] {
+            assert!(store.request(&request.to_string()).is_err());
+        }
+        let event = call(&store, json!({"op":"removeProfiles","ids":[1]}));
         assert_eq!(
-            call(&store, json!({"op":"query","table":"scripts"}))[0]["label"],
-            "x"
+            event["changes"],
+            json!([
+                "Profiles",
+                "Rules",
+                "DisabledRules",
+                "ProxyGroups",
+                "ProxyDialers"
+            ])
         );
+        let event = call(&store, json!({"op":"enableRule","owner":1,"id":1}));
+        assert_eq!(event["changes"], json!(["Rules", "DisabledRules"]));
     }
 
     #[test]
     fn provider_edits_follow_the_committed_label_and_roll_back_together() {
         let store = Store::open(":memory:").unwrap();
         let profile = json!({"id":1,"type":"custom","label":"custom","url":"","extendType":"standard","autoUpdateDurationMillis":0,"autoUpdate":false,"selectedMap":{},"unfoldSet":[]});
-        call(
-            &store,
-            json!({"write":{"op":"save","table":"profiles","rows":[profile]}}),
-        );
+        call(&store, json!({"op":"saveProfiles","rows":[profile]}));
         let rule = json!({"id":2,"profileId":1,"ruleAction":"RULE_SET","ruleProvider":"ads","ruleTarget":"REJECT","noResolve":false,"src":false});
-        call(
-            &store,
-            json!({"write":{"op":"save","table":"rules","rows":[rule]}}),
-        );
-        let edit = |name: &str, url: Value| {
-            json!({"write":{"op":"save","table":"clash_providers",
-            "followReferences":true,"rows":[{"id":3,"label":name,"url":url}]}})
-        };
-        let current =
-            || call(&store, json!({"op":"query","table":"rules"}))[0]["ruleProvider"].clone();
+        call(&store, json!({"op":"saveRules","rows":[rule]}));
+        let edit = |name: &str, url: Value| json!({"op":"editRuleProviders","rows":[{"id":3,"label":name,"url":url}]});
+        let current = || call(&store, json!({"op":"listRules"}))[0]["ruleProvider"].clone();
         call(&store, edit("ads", json!("")));
         call(&store, edit("block", json!("")));
         assert_eq!(current(), "block");
@@ -130,28 +144,22 @@ mod tests {
     fn renamed_nodes_update_only_explicit_members_and_related_picks() {
         let store = Store::open(":memory:").unwrap();
         let profile = json!({"id":1,"type":"custom","label":"mine","url":"","extendType":"standard","autoUpdateDurationMillis":3600000,"autoUpdate":false,"selectedMap":{"one":"a","two":"a"},"unfoldSet":[]});
-        call(
-            &store,
-            json!({"write":{"op":"save","table":"profiles","rows":[profile]}}),
-        );
+        call(&store, json!({"op":"saveProfiles","rows":[profile]}));
         let group = json!({"id":22,"name":"one","profileId":1,"type":"select","proxies":["a"],"default-selected":"a","hidden":true});
+        call(&store, json!({"op":"saveProxyGroups","rows":[group]}));
         call(
             &store,
-            json!({"write":{"op":"save","table":"proxy_groups","rows":[group]}}),
+            json!({"op":"saveCustomProxies","rows":[{"id":3,"definition":{"name":"a"}}]}),
         );
         call(
             &store,
-            json!({"write":{"op":"save","table":"custom_proxies","rows":[{"id":3,"definition":{"name":"a"}}]}}),
+            json!({"op":"editCustomProxies","rows":[{"id":3,"definition":{"name":"b"}}]}),
         );
-        call(
-            &store,
-            json!({"write":{"op":"save","table":"custom_proxies","followReferences":true,"rows":[{"id":3,"definition":{"name":"b"}}]}}),
-        );
-        let groups = call(&store, json!({"op":"query","table":"proxy_groups"}));
+        let groups = call(&store, json!({"op":"listProxyGroups"}));
         assert_eq!(groups[0]["default-selected"], "b");
         assert_eq!(groups[0]["hidden"], true);
         assert_eq!(
-            call(&store, json!({"op":"query","table":"profiles"}))[0]["selectedMap"],
+            call(&store, json!({"op":"listProfiles"}))[0]["selectedMap"],
             json!({"one":"b","two":"a"})
         );
     }

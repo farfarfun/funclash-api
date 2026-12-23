@@ -22,9 +22,9 @@ fn column(db: &Connection, sql: &str, arg: Option<String>) -> Result<Value> {
     rows.collect::<Result<Vec<_>>>().map(Value::Array)
 }
 
-pub fn read(db: &Connection, args: &Value) -> Result<Value> {
-    let table = args["table"].as_str().unwrap_or_default();
-    match text(args, "op")? {
+pub fn read(db: &Connection, command: &crate::contract::Command, args: &Value) -> Result<Value> {
+    let table = command.table;
+    match command.action {
         "revision" => Ok(revision(db)?.into()),
         "draftSubscription" => crate::subscriptions::draft(db, args),
         "preview" => crate::recovery::preview(db, args),
@@ -94,13 +94,13 @@ fn touch(db: &Connection, url: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn write(db: &Connection, args: &Value) -> Result<Value> {
-    let table = args["table"].as_str().unwrap_or_default();
+pub fn write(db: &Connection, command: &crate::contract::Command, args: &Value) -> Result<Value> {
+    let table = command.table;
     let owner = || number(args, "owner");
     let items = || args["rows"].as_array().ok_or(Error::InvalidQuery);
     let before = db.total_changes();
     let mut changes = Value::Null;
-    match text(args, "op")? {
+    match command.action {
         "confirmSelection" => {
             let id = number(args, "id")?;
             let group = text(args, "group")?;
@@ -125,11 +125,10 @@ pub fn write(db: &Connection, args: &Value) -> Result<Value> {
             )?;
         }
         "saveSubscription" => return crate::subscriptions::commit(db, args),
-        "save" => {
-            if args["followReferences"] == true {
+        "renameReferences" => changes = references::rename(db, args)?,
+        "save" | "edit" => {
+            if command.action == "edit" {
                 changes = references::follow_edit(db, table, items()?)?
-            } else if !args["rename"].is_null() {
-                changes = references::rename(db, &args["rename"])?
             }
             if let Some(icon) = args["icon"].as_str() {
                 touch(db, icon)?

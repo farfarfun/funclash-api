@@ -59,6 +59,8 @@ pub fn follow_edit(db: &Connection, table: &str, rows: &[Value]) -> Result<Value
         return Ok(Value::Null);
     };
     let (kind, path) = match table {
+        "profiles" if previous["type"] != "custom" => ("providers", "/label"),
+        "profiles" => return Ok(Value::Null),
         "clash_providers" => ("sets", "/label"),
         "custom_proxies" => ("proxies", "/definition/name"),
         "proxy_groups" if item["profileId"] == previous["profileId"] => ("groups", "/name"),
