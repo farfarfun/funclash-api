@@ -14,11 +14,11 @@ const MAX_CONFIG: u64 = 32 << 20;
 const MAX_TOTAL: u64 = 2 << 30;
 const MAX_ENTRIES: usize = 65536;
 
-fn invalid() -> io::Error {
+pub(crate) fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
 }
 
-fn path<'a>(input: &'a Value, key: &str) -> io::Result<&'a Path> {
+pub(crate) fn path<'a>(input: &'a Value, key: &str) -> io::Result<&'a Path> {
     input[key]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -218,6 +218,7 @@ pub fn archive(request: &str) -> String {
     let input: Value = serde_json::from_str(request).unwrap_or_default();
     let result = match input["op"].as_str() {
         Some("write") => write(&input).map(|_| Value::Null),
+        Some("legacy") => crate::legacy::migrate(&input),
         Some("read") => unpack(&input),
         _ => Err(invalid()),
     };

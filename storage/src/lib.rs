@@ -4,6 +4,7 @@ use rusqlite::Connection;
 use std::sync::Mutex;
 
 mod commands;
+mod legacy;
 mod migration;
 mod references;
 mod rows;
