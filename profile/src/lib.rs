@@ -4,6 +4,7 @@ mod activity;
 pub mod panel;
 pub mod profile;
 mod quality;
+pub mod route;
 mod runtime;
 mod system_dns;
 pub use runtime::merge_dns;
