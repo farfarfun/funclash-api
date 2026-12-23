@@ -71,3 +71,39 @@ fn subscription_backups_require_the_original_passphrase() {
     assert!(restore("incorrect passphrase", file.clone()).is_err());
     assert_eq!(restore("correct passphrase", file).unwrap(), bytes);
 }
+
+pub fn credentials(args: &serde_json::Value) -> Result<(url::Url, &str, &str, &str)> {
+    let field = |k: &str| {
+        args[k]
+            .as_str()
+            .filter(|v| v.len() <= 8192 && !v.contains(['\r', '\n']))
+            .ok_or_else(|| anyhow!("invalid WebDAV parameter"))
+    };
+    let root = url::Url::parse(field("uri")?.trim())?;
+    ensure!(
+        root.host().is_some()
+            && root.username().is_empty()
+            && root.password().is_none()
+            && root.query().is_none()
+            && root.fragment().is_none(),
+        "invalid WebDAV address"
+    );
+    ensure!(
+        root.scheme() == "https"
+            || (root.scheme() == "http"
+                && matches!(root.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))),
+        "WebDAV requires HTTPS"
+    );
+    let user = field("user")?.trim();
+    let password = field("password")?;
+    ensure!(
+        !user.is_empty() && !user.contains(':') && !password.is_empty(),
+        "invalid WebDAV credentials"
+    );
+    let phrase = field("passphrase")?;
+    ensure!(
+        phrase.trim().chars().count() >= 12 && phrase.len() <= 1024 && phrase != password,
+        "invalid backup passphrase"
+    );
+    Ok((root, user, password, phrase))
+}

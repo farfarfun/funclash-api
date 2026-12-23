@@ -40,37 +40,12 @@ impl WebDav {
     }
 
     fn from_args(args: &Value) -> Result<Self> {
-        let mut root = Url::parse(string(&args["uri"])?.trim())?;
-        ensure!(
-            root.host().is_some()
-                && root.username().is_empty()
-                && root.password().is_none()
-                && root.query().is_none()
-                && root.fragment().is_none(),
-            "invalid WebDAV address"
-        );
-        ensure!(
-            root.scheme() == "https"
-                || (root.scheme() == "http"
-                    && matches!(root.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))),
-            "WebDAV requires HTTPS"
-        );
+        let (mut root, user, password, phrase) = vault::credentials(args)?;
         root.path_segments_mut()
             .map_err(|_| anyhow::anyhow!("invalid WebDAV address"))?
             .pop_if_empty()
             .push("FunClash")
             .push("");
-        let user = string(&args["user"])?.trim();
-        let password = string(&args["password"])?;
-        ensure!(
-            !user.is_empty() && !user.contains(':') && !password.is_empty(),
-            "invalid WebDAV credentials"
-        );
-        let phrase = string(&args["passphrase"])?;
-        ensure!(
-            phrase.trim().chars().count() >= 12 && phrase.len() <= 1024 && phrase != password,
-            "invalid backup passphrase"
-        );
         Ok(Self {
             passphrase: phrase.to_owned(),
             uri: root.into(),

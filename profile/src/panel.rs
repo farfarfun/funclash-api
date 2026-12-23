@@ -85,7 +85,11 @@ fn shared(method: &str) -> Option<PanelPermission> {
         | "getTraffic"
         | "getTotalTraffic"
         | "getTrafficSnapshot" => Read,
-        "panel.setAddedRules"
+        "panel.setWebDav"
+        | "panel.setWebDavAuto"
+        | "panel.backupSubscriptions"
+        | "panel.restoreSubscriptions"
+        | "panel.setAddedRules"
         | "panel.setDnsOverrides"
         | "panel.activateProfile"
         | "panel.selectProxy"
@@ -108,11 +112,7 @@ pub fn permission(method: &str) -> Option<PanelPermission> {
         "panel.audit" | "panel.devices" => OwnerRead,
         "panel.pair" | "panel.revoke" => OwnerWrite,
         "panel.getProviders" => Read,
-        "panel.setWebDav"
-        | "panel.setWebDavAuto"
-        | "panel.backupSubscriptions"
-        | "panel.restoreSubscriptions"
-        | "panel.updateProvider" => Write,
+        "panel.updateProvider" => Write,
         _ => return shared(method),
     })
 }
@@ -201,6 +201,8 @@ mod tests {
             "panel.setMode",
             "panel.importSubscription",
             "panel.activity",
+            "panel.setWebDav",
+            "panel.restoreSubscriptions",
         ] {
             assert!(desktop_allows(name) && permission(name).is_some());
         }
@@ -224,12 +226,7 @@ mod tests {
         ] {
             assert!(!desktop_allows(name) && permission(name).is_none());
         }
-        for name in [
-            "panel.devices",
-            "panel.pair",
-            "panel.revoke",
-            "panel.setWebDav",
-        ] {
+        for name in ["panel.devices", "panel.pair", "panel.revoke"] {
             assert!(!desktop_allows(name) && permission(name).is_some());
         }
         for name in [

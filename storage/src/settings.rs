@@ -63,6 +63,20 @@ fn valid(data: &Value) -> bool {
                 })))
 }
 
+pub fn open(db: &Connection) -> Result<Connection> {
+    let parent = Path::new(db.path().ok_or(Error::InvalidQuery)?)
+        .parent()
+        .ok_or(Error::InvalidQuery)?;
+    let path = parent.join("settings.sqlite");
+    if path.is_symlink() {
+        return Err(Error::InvalidQuery);
+    }
+    let private = Connection::open(&path)?;
+    private.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA secure_delete=ON;
+        CREATE TABLE IF NOT EXISTS settings(slot INTEGER PRIMARY KEY CHECK(slot=1),data TEXT NOT NULL)")?;
+    Ok(private)
+}
+
 pub fn execute(db: &Connection, args: &Value) -> Result<Value> {
     let data = &args["settings"];
     if args["op"] == "saveSettings" || args["op"] == "validateSettings" {
@@ -73,16 +87,7 @@ pub fn execute(db: &Connection, args: &Value) -> Result<Value> {
             return Ok(Value::Bool(true));
         }
     }
-    let parent = Path::new(db.path().ok_or(Error::InvalidQuery)?)
-        .parent()
-        .ok_or(Error::InvalidQuery)?;
-    let path = parent.join("settings.sqlite");
-    if path.is_symlink() {
-        return Err(Error::InvalidQuery);
-    }
-    let private = Connection::open(path)?;
-    private.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA secure_delete=ON;
-        CREATE TABLE IF NOT EXISTS settings(slot INTEGER PRIMARY KEY CHECK(slot=1),data TEXT NOT NULL)")?;
+    let private = open(db)?;
     match args["op"].as_str() {
         Some("saveSettings") => {
             private.execute("INSERT INTO settings(slot,data) VALUES(1,?) ON CONFLICT(slot) DO UPDATE SET data=excluded.data WHERE data!=excluded.data",[data.to_string()])?;

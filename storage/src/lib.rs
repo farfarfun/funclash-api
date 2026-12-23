@@ -18,6 +18,7 @@ mod rows;
 mod settings;
 mod subscriptions;
 mod vault;
+mod webdav;
 
 pub struct Store(
     Mutex<Connection>,
@@ -51,6 +52,9 @@ impl Store {
                     .map_err(|_| "cannot commit custom profile")?;
                 operation.response(jobs)
             }
+        } else if operation.action == "webdav" {
+            webdav::execute(&db, &input)
+                .map_err(|_| "invalid or unavailable subscription backup")?
         } else if operation.action == "settings" {
             settings::execute(&db, &input)
                 .map_err(|_| "invalid or unavailable business settings")?

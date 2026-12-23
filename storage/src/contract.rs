@@ -30,6 +30,9 @@ impl Command {
         let name = input["op"].as_str()?;
         let (action, topic) = match name {
             "previewCustom" | "importCustom" => ("custom", "*"),
+            "webDavSummary" | "webDavStart" | "webDavPlan" | "webDavSave" | "webDavResult" => {
+                ("webdav", "")
+            }
             "validateSettings" | "loadSettings" | "saveSettings" => ("settings", ""),
             "revision" => ("revision", ""),
             "preview" => ("preview", ""),

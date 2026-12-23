@@ -67,28 +67,33 @@ pub fn draft(db: &Connection, input: &Value) -> Result<Value> {
             let source = data["url"].as_str().unwrap_or(old);
             let url = address(source)?;
             let settings = &data["settings"];
-            let site = settings["airportUrl"].as_str().ok_or(Error::InvalidQuery)?;
-            if site.len() > 2048 || (!site.is_empty() && address(site)? == url) {
-                return Err(Error::InvalidQuery);
-            }
-            let interval = settings["intervalMinutes"]
-                .as_i64()
-                .filter(|n| (1..=525600).contains(n))
-                .ok_or(Error::InvalidQuery)?;
-            let auto = settings["autoUpdate"]
-                .as_bool()
-                .ok_or(Error::InvalidQuery)?;
             download = old != source;
             profile = previous.clone();
             profile["url"] = json!(source);
             profile["label"] = json!(label);
-            profile["airportUrl"] = json!(site);
-            profile["autoUpdateDurationMillis"] = json!(interval * 60000);
-            profile["autoUpdate"] = json!(auto);
+            apply_settings(&mut profile, settings, url)?;
         }
         _ => return Err(Error::InvalidQuery),
     }
     Ok(json!({"previous":previous,"profile":profile,"download":download}))
+}
+
+pub fn apply_settings(profile: &mut Value, settings: &Value, url: Url) -> Result<()> {
+    let site = settings["airportUrl"].as_str().ok_or(Error::InvalidQuery)?;
+    if site.len() > 2048 || (!site.is_empty() && address(site)? == url) {
+        return Err(Error::InvalidQuery);
+    }
+    let interval = settings["intervalMinutes"]
+        .as_i64()
+        .filter(|n| (1..=525600).contains(n))
+        .ok_or(Error::InvalidQuery)?;
+    let auto = settings["autoUpdate"]
+        .as_bool()
+        .ok_or(Error::InvalidQuery)?;
+    profile["airportUrl"] = json!(site);
+    profile["autoUpdateDurationMillis"] = json!(interval * 60000);
+    profile["autoUpdate"] = json!(auto);
+    Ok(())
 }
 
 pub fn commit(db: &Connection, input: &Value) -> Result<Value> {
