@@ -4,6 +4,8 @@ use rusqlite::Connection;
 use std::sync::Mutex;
 
 mod commands;
+mod dav;
+pub use dav::DavRequest;
 mod legacy;
 mod migration;
 mod references;

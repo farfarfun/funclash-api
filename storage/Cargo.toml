@@ -13,3 +13,6 @@ rusqlite = { version = "0.38", features = ["bundled"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 flate2 = "1"
+url = "2"
+digest_auth = "0.3"
+base64 = "0.22"
