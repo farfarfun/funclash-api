@@ -151,32 +151,90 @@ fn service_result<'a>(name: &str, result: &'a Value) -> (&'static str, &'a str) 
     (status, region)
 }
 
-fn valid_outbound(body: &str) -> bool {
-    let public = |ip: &str| ip.parse().is_ok_and(funclash_common::address::public);
-    if let Ok(data) = serde_json::from_str::<Value>(body) {
-        return data.get("ip").or_else(|| data.get("query"))
-            .and_then(Value::as_str).is_some_and(public)
-            && ["country", "country_code", "countryCode", "cc"].iter()
-                .map(|key| &data[*key]).chain([&data["location"]["country_code"]])
-                .any(|value| value.as_str().is_some_and(|code| !code.is_empty()));
+const OUTBOUND_SOURCES: [&str; 9] = [
+    "https://www.cloudflare.com/cdn-cgi/trace",
+    "https://api.ip.sb/geoip",
+    "https://ipinfo.io/json",
+    "https://ipwho.is",
+    "http://ip-api.com/json",
+    "https://get.geojs.io/v1/ip/geo.json",
+    "https://api.country.is",
+    "https://api.ipquery.io/?format=json",
+    "https://ident.me/json",
+];
+
+fn outbound_info(body: &str, built_in: bool) -> Option<Value> {
+    let data = serde_json::from_str::<Value>(body).ok();
+    let (ip, code) = if let Some(data) = &data {
+        let ip = data.get("ip").or_else(|| data.get("query"))?.as_str()?;
+        let code = [
+            &data["country_code"],
+            &data["countryCode"],
+            &data["cc"],
+            &data["location"]["country_code"],
+            &data["country"],
+        ]
+        .into_iter()
+        .find_map(|v| {
+            v.as_str()
+                .filter(|c| !c.is_empty() && (!built_in || c.len() == 2))
+        })?;
+        (ip, code)
+    } else {
+        let get = |key| body.lines().find_map(|line| line.strip_prefix(key));
+        (get("ip=")?, get("loc=")?)
+    };
+    if !funclash_common::address::public(ip.parse().ok()?)
+        || code.is_empty()
+        || (built_in && (code.len() != 2 || !code.bytes().all(|b| b.is_ascii_alphabetic())))
+    {
+        return None;
     }
-    body.lines().any(|line| line.strip_prefix("ip=").is_some_and(public))
-        && body.lines().any(|line| line.strip_prefix("loc=").is_some_and(|code| !code.is_empty()))
+    Some(json!({"ip":ip, "countryCode":code.to_ascii_uppercase()}))
+}
+
+fn diagnostic(result: &Value) -> Value {
+    if result["status-code"]
+        .as_u64()
+        .is_some_and(|code| (100..=599).contains(&code))
+    {
+        json!({"status-code":result["status-code"],"delay":result["delay"].as_u64().unwrap_or_default()})
+    } else if result["error"] == "timeout" {
+        json!({"error":"timeout"})
+    } else {
+        json!({"error":"failed"})
+    }
+}
+
+pub(super) async fn review(engine: &Engine) -> Value {
+    let check = |name: &'static str| async move {
+        let args = json!({"proxy-name":name, "timeout":8000});
+        diagnostic(
+            &probe(
+                engine,
+                &args,
+                funclash_common::probe::DEFAULT_URL,
+                &json!({}),
+                1024,
+            )
+            .await,
+        )
+    };
+    let (direct, routed) = tokio::join!(check("DIRECT"), check(""));
+    json!({"direct":direct, "routed":routed})
 }
 
 fn unique_urls(values: &[Value]) -> Vec<&str> {
     let mut seen = std::collections::HashSet::new();
-    values.iter().filter_map(Value::as_str)
-        .map(str::trim).filter(|url| !url.is_empty() && seen.insert(*url))
+    values
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|url| !url.is_empty() && seen.insert(*url))
         .collect()
 }
 
-pub async fn invoke(
-    engine: &Engine,
-    method: &str,
-    args: &Value,
-    stamp: Value,
-) -> Result<Value> {
+pub async fn invoke(engine: &Engine, method: &str, args: &Value, stamp: Value) -> Result<Value> {
     match method {
         "probe" => Ok(probe(
             engine,
@@ -187,15 +245,28 @@ pub async fn invoke(
         )
         .await),
         "outboundIp" => {
-            let futures = unique_urls(list(&args["urls"])?)
+            let requested = list(&args["urls"])?;
+            let built_in = args["builtin"] == true;
+            let sources = if built_in {
+                OUTBOUND_SOURCES.to_vec()
+            } else {
+                unique_urls(requested)
+            };
+            let futures = sources
                 .into_iter()
                 .map(|url| probe(engine, args, url, &stamp, 4096))
                 .collect::<Vec<_>>();
             let mut urls = stream::iter(futures).buffer_unordered(3);
-            while let Some(result) = urls.next().await {
+            while let Some(mut result) = urls.next().await {
                 if result["status-code"] == 200
-                    && result["body"].as_str().is_some_and(valid_outbound)
+                    && let Some(info) = result["body"]
+                        .as_str()
+                        .and_then(|body| outbound_info(body, built_in))
                 {
+                    if built_in {
+                        result.as_object_mut().unwrap().remove("body");
+                        result["info"] = info;
+                    }
                     return Ok(result);
                 }
             }
@@ -219,9 +290,14 @@ pub async fn invoke(
                     "core-epoch":stamp["core-epoch"],"picks-version":stamp["picks-version"]
                 }))
             }).collect::<Vec<_>>();
-            let mut items = stream::iter(futures).buffer_unordered(4).collect::<Vec<_>>().await;
+            let mut items = stream::iter(futures)
+                .buffer_unordered(4)
+                .collect::<Vec<_>>()
+                .await;
             items.sort_unstable_by_key(|(index, _)| *index);
-            Ok(Value::Array(items.into_iter().map(|(_, row)| row).collect()))
+            Ok(Value::Array(
+                items.into_iter().map(|(_, row)| row).collect(),
+            ))
         }
         _ => bail!("not_implemented"),
     }
@@ -233,11 +309,41 @@ mod tests {
 
     #[test]
     fn only_valid_address_fields_win_the_probe_race() {
-        assert!(valid_outbound(r#"{"ip":"1.1.1.1","country":"AU"}"#));
-        assert!(valid_outbound("ip=2606:4700:4700::1111\nloc=US"));
-        assert!(!valid_outbound(r#"{"error":"try 1.1.1.1"}"#));
-        assert!(!valid_outbound("ip=::ffff:127.0.0.1\nloc=US"));
-        assert!(!valid_outbound("ip=1.1.1.1"));
+        for body in [
+            r#"{"ip":"1.1.1.1","country":"AU"}"#,
+            r#"{"ip":"1.1.1.1","country":"Australia","country_code":"AU"}"#,
+            r#"{"query":"1.1.1.1","countryCode":"AU"}"#,
+            r#"{"ip":"1.1.1.1","location":{"country_code":"AU"}}"#,
+            r#"{"ip":"1.1.1.1","cc":"AU"}"#,
+            "ip=1.1.1.1\nloc=au",
+        ] {
+            assert_eq!(
+                outbound_info(body, true),
+                Some(json!({"ip":"1.1.1.1","countryCode":"AU"}))
+            );
+        }
+        assert!(outbound_info("ip=2606:4700:4700::1111\nloc=US", true).is_some());
+        assert!(outbound_info(r#"{"ip":"1.1.1.1","country":"Australia"}"#, false).is_some());
+        for invalid in [
+            r#"{"error":"try 1.1.1.1"}"#,
+            "ip=::ffff:127.0.0.1\nloc=US",
+            "ip=1.1.1.1",
+            "ip=1.1.1.1\nloc=12",
+            r#"{"ip":"1.1.1.1","country":"Australia"}"#,
+        ] {
+            assert!(outbound_info(invalid, true).is_none());
+        }
+    }
+
+    #[test]
+    fn review_never_returns_response_data_or_route_details() {
+        let raw = json!({"status-code":204,"delay":17,"body":"private","chains":["private"]});
+        assert_eq!(diagnostic(&raw), json!({"status-code":204,"delay":17}));
+        assert_eq!(
+            diagnostic(&json!({"error":"timeout","message":"secret"})),
+            json!({"error":"timeout"})
+        );
+        assert_eq!(diagnostic(&Value::Null), json!({"error":"failed"}));
     }
 
     #[test]

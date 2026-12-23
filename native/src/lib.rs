@@ -485,6 +485,13 @@ impl Core {
                     engine.select(name, member)
                 };
                 let changed = before != engine.selected(name);
+                if changed && result.is_ok() {
+                    match a["close-connections"].as_bool() {
+                        Some(true) => engine.close_connections(),
+                        Some(false) => engine.flush_dns(),
+                        None => (),
+                    }
+                }
                 s.update_route(&self.tx, false);
                 return Ok(
                     json!({"changed":changed,"message":result.err().map(|e|e.to_string()).unwrap_or_default()}),
@@ -560,6 +567,15 @@ impl Core {
                         async move { engine.delay(&name, &url, ms).await }
                     },
                 ).await;
+            }
+            "networkReview" => {
+                let engine = s.engine()?.clone();
+                let stamp = s.stamp();
+                drop(s);
+                let review = probes::review(&engine).await;
+                let current = self.state.lock().await;
+                ensure!(current.engine.is_some() && current.stamp() == stamp, "stale probe");
+                return Ok(review);
             }
             "probe" | "outboundIp" | "serviceCheck" => {
                 let engine = s.engine()?.clone();

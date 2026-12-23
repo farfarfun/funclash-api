@@ -5,6 +5,7 @@ pub mod panel;
 pub mod profile;
 mod quality;
 mod runtime;
+mod system_dns;
 pub use runtime::merge_dns;
 #[cfg(feature = "script")]
 pub mod script;
@@ -19,6 +20,7 @@ pub fn process_request(request: &str) -> Option<String> {
         "logSummary" => activity::summary(&request),
         "groups" => profile::group_order(&request),
         "selection" => Some(profile::selection(&request)?.to_string()),
+        "systemDns" => system_dns::plan(&request),
         "quality" => Some(quality::advance(&request)?.to_string()),
         _ => None,
     }
