@@ -1,5 +1,6 @@
 use md5::{Digest, Md5};
 
+pub mod panel;
 pub mod profile;
 mod runtime;
 pub use runtime::merge_dns;

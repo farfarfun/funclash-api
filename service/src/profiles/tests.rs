@@ -198,6 +198,16 @@ async fn picks_survive_restart_and_invalid_refresh() -> Result<()> {
     }
     let groups = service.call("getProxies", &Value::Null).await?;
     assert_eq!(groups["all"], json!(["GLOBAL", "Work", "Auto", "Backup"]));
+    let automatic = json!({"profileId":id,"group":"Auto","proxy":"Tokyo"});
+    service.call("panel.selectProxy", &automatic).await?;
+    assert_eq!(service.updates.borrow()["profiles"][0]["picks"]["Auto"], "Tokyo");
+    for (group, proxy) in [("Work", ""), ("Auto", "missing")] {
+        let invalid = json!({"profileId":id,"group":group,"proxy":proxy});
+        assert!(service.call("panel.selectProxy", &invalid).await.is_err());
+    }
+    let clear = json!({"profileId":id,"group":"Auto","proxy":""});
+    service.call("panel.selectProxy", &clear).await?;
+    assert_eq!(service.updates.borrow()["profiles"][0]["picks"], json!({}));
     service
         .call(
             "panel.selectProxy",
@@ -244,6 +254,7 @@ async fn picks_survive_restart_and_invalid_refresh() -> Result<()> {
     );
     drop(service);
     let restored = open().await?;
+    assert_eq!(restored.updates.borrow()["profiles"][0]["picks"], json!({"Work":"Paris"}));
     assert_eq!(
         restored.call("panel.getDnsOverrides", &id).await?,
         json!({"revision":1,"dns":dns["dns"]})
@@ -618,6 +629,8 @@ async fn vpn_fd_handles_dns_reload_and_stop() -> Result<()> {
         assert_eq!(&response[12..20], &[198, 18, 0, 2, 198, 18, 0, 1]);
         assert_eq!(&response[28..30], &[0, 123]);
         assert_ne!(response[30] & 128, 0);
+        let state = service.state.lock().await;
+        state.activity.as_ref().unwrap().assert_subscribed(state.engine.as_ref().unwrap());
     }
     assert_eq!(service.traffic.receiver_count(), 0);
     service.sample_once().await;

@@ -10,6 +10,7 @@ Keep the service directory private and outside the web directory. Use TLS off lo
 | --- | --- | --- |
 | `panel.pair` | Unique label, 1–128 bytes | New random controller token, shown once |
 | `panel.devices` | null | Array of IDs and labels |
+| `panel.audit` | null | Up to 128 recent changes with actor, method, time and outcome |
 | `panel.revoke` | ID | true, disconnects all sessions using that credential |
 
 Each link grants control of the service, including subscriptions and backups. Give a different link to each trusted controller. Only SHA-256 digests of controller tokens are stored. Already accepted operations may finish after revocation. The server rejects future calls from that device. Desktop sharing returns the address and fingerprint over the private pipe. The desktop injects the controller token into the URL fragment only after pairing.
@@ -62,6 +63,10 @@ The CLI calls `serve` for an explicit listener or `managed` for a private epheme
 The `android` crate provides a JNI library. Android's foreground VPN service starts the API without Web assets. The API requests a tunnel only when a proxy starts. The service applies the engine's routes, MTU and addresses, excludes its own application to avoid routing loops, and transfers ownership of the descriptor to the engine. Managed Android tokens are ephemeral. The assembly repository supplies the Android permission adapter. Flutter source is maintained in [funclash-client](https://github.com/farfarfun/funclash-client).
 
 ## Dashboard data
+
+Both hosts accept `getTraffic`, `getTotalTraffic` and `getTrafficSnapshot` with a boolean argument. Pass true for proxy traffic only. A snapshot contains `rate` and `total`, each with `up` and `down` in bytes per second and bytes respectively. For the last 24 hourly buckets use `getTotalTraffic` with `{"history":true}` for proxy traffic or `{"history":false}` for all traffic. Closing the panel stops push events and leaves sampling active while the engine runs.
+
+An empty `proxy` in `panel.selectProxy` clears a manual override on a URL test or fallback group. Other groups reject that operation. Profile identifiers travel as strings. A failed selection leaves the saved choice unchanged.
 
 Traffic samples include counts for live connections, recent requests and DNS queries. The authenticated `panel.activity` command accepts `live`, `requests` or `dns`. It returns at most 200 active connections or the latest 100 events in memory. The response omits process paths, credentials and DNS answer bodies. Hosts advertising `supportsActivityPages` also accept an object with `view`, zero-based `offset` and `limit` at the same caps. Live pages rank by sampled bytes per second and then cumulative bytes, with a 500 ms snapshot window. Recent DNS and request pages accept an optional `query` up to 512 bytes. All whitespace-separated terms must match the host, type or route before pagination. With `supportsLiveSearch`, send `{"view":"live","paged":true,"query":"example 443"}`. Terms match host, network, route and destination port before paging. Pass the same query, returned `snapshot` and `next` as `cursor` to continue until `next` is null. Discard all pending pages if the snapshot expires or the session changes. Activity resets with the engine. Only grant access to trusted controllers.
 

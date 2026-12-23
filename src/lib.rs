@@ -320,9 +320,9 @@ async fn session(mut socket: WebSocket, host: Arc<Service>, access: Arc<Access>)
             result=updates.changed()=>{
                 result?;
                 let data=updates.borrow_and_update().clone();
-                frame(json!({"service":data}))
+                frame(Channel::Panel.event("service", data))
             }
-            sample=async {traffic.as_mut().unwrap().recv().await}, if traffic.is_some()=>match sample {Ok(message)=>frame(json!({"traffic":message})), Err(_)=>continue},
+            sample=async {traffic.as_mut().unwrap().recv().await}, if traffic.is_some()=>match sample {Ok(message)=>frame(Channel::Panel.event("traffic", message)), Err(_)=>continue},
             message=async {
                 match queue.pop_front() {
                     Some(message) => Some(Ok(message)),

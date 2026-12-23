@@ -60,9 +60,7 @@ fn list(v: &Value) -> Result<&[Value]> {
     v.as_array().map(Vec::as_slice).context("invalid_arguments")
 }
 fn event(kind: &str, data: Value) -> Vec<u8> {
-    json!({"method":"message","arguments":[{"type":kind,"data":data}]})
-        .to_string()
-        .into_bytes()
+    Channel::Native.event(kind, data).to_string().into_bytes()
 }
 
 impl State {
@@ -175,6 +173,19 @@ impl Core {
         mut dns: broadcast::Receiver<Value>,
     ) {
         s.tasks = JoinSet::new();
+        let weak = Arc::downgrade(&self.state);
+        s.tasks.spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let Some(state) = weak.upgrade() else { break };
+                let mut state = state.lock().await;
+                let State { engine: Some(engine), running: Some(_), history, .. } = &mut *state else {
+                    continue;
+                };
+                let Ok(now) = std::time::UNIX_EPOCH.elapsed() else { continue };
+                traffic::record(history, now.as_secs() / 3600, &engine.traffic(), &engine.traffic_by_outbound()["proxy"]);
+            }
+        });
         let tx = self.tx.clone();
         let snapshot = engine.clone();
         s.tasks.spawn(async move {
@@ -452,7 +463,7 @@ impl Core {
             }
             "getProxies" => {
                 let Some(engine) = &s.engine else {
-                    return Ok(json!({"proxies":{},"all":[]}));
+                    return routing::snapshot(json!({"proxies":{},"all":[]}), a);
                 };
                 let generation = engine.proxy_revision();
                 if let Some(delta) = self.proxies.delta(generation, a, |name| engine.selected(name)) {

@@ -40,9 +40,11 @@ struct State {
 
 impl State {
     async fn activate(&mut self, engine: Option<Engine>, running: bool) -> Result<()> {
-        let logs = engine.as_ref().filter(|_| running && self.data.vpn.is_some())
+        // A running listener keeps its event registry and byte counters on reload.
+        let registry = if self.listener.is_some() { &self.engine } else { &engine };
+        let logs = registry.as_ref().filter(|_| running && self.data.vpn.is_some())
             .map(|engine| dashboard::Logs::new(engine.clone()));
-        let activity = engine
+        let activity = registry
             .as_ref()
             .filter(|_| running)
             .map(activity::Activity::new);
@@ -400,10 +402,15 @@ impl Service {
             }
             "panel.selectProxy" => {
                 let id = string(&args["profileId"])?;
-                ensure!(next.active.as_deref() == Some(id), "inactive profile");
+                ensure!(funclash_profile::panel::accepts_target(method, id, next.active.as_deref(), &[]), "inactive profile");
                 let (group, proxy) = (string(&args["group"])?, string(&args["proxy"])?);
                 let profile = next.get_mut(id)?;
-                profile.picks[group] = json!(proxy);
+                let picks = profile.picks.as_object_mut().context("invalid picks")?;
+                if proxy.is_empty() {
+                    picks.remove(group);
+                } else {
+                    picks.insert(group.to_owned(), json!(proxy));
+                }
                 selection = Some((group, proxy));
                 false
             }
@@ -436,6 +443,7 @@ impl Service {
         selection: Option<(&str, &str)>,
     ) -> Result<()> {
         let toggle = next.running != state.data.running;
+        let reset_counters = reload && !(next.running && state.listener.is_some());
         if toggle {
             next.started = next.running.then(now);
         }
@@ -446,11 +454,12 @@ impl Service {
             let engine = if reload { prepared } else { previous.clone() };
             state.activate(engine, next.running).await?;
         } else if let Some((group, proxy)) = selection {
-            state
-                .engine
-                .as_ref()
-                .context("missing active profile")?
-                .select(group, proxy)?;
+            let engine = state.engine.as_ref().context("missing active profile")?;
+            if proxy.is_empty() {
+                engine.clear_selection(group)?;
+            } else {
+                engine.select(group, proxy)?;
+            }
         }
         if let Err(error) = staged.persist(self.root.join("profiles.enc")) {
             if reload || toggle {
@@ -461,7 +470,7 @@ impl Service {
             }
             return Err(error.error.into());
         }
-        if reload {
+        if reset_counters {
             for history in &mut state.history {
                 history.reset_counter();
             }
@@ -511,12 +520,11 @@ impl Service {
         let Some(engine) = engine else { return };
         let hour = now() / 3_600_000;
         let counters = engine.traffic();
-        history[1].sample(hour, traffic::counters(&engine.traffic_by_outbound()["proxy"]));
+        traffic::record(history, hour, &counters, &engine.traffic_by_outbound()["proxy"]);
         if self.traffic.receiver_count() == 0 {
-            history[0].sample(hour, traffic::counters(&counters));
             return;
         }
-        let mut snapshot = history[0].snapshot(hour, &counters);
+        let mut snapshot = history[0].current(&counters);
         let (requests, dns) = activity.as_mut().map(activity::Activity::counts).unwrap_or_default();
         snapshot["requests"] = json!(requests);
         snapshot["dns"] = json!(dns);

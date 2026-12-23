@@ -6,6 +6,11 @@ pub fn counters(sample: &Value) -> [u64; 2] {
     ["upTotal", "downTotal"].map(|key| sample[key].as_u64().unwrap_or(0))
 }
 
+pub fn record(history: &mut [History; 2], hour: u64, all: &Value, proxy: &Value) {
+    history[0].sample(hour, counters(all));
+    history[1].sample(hour, counters(proxy));
+}
+
 pub fn read(
     history: &mut [History; 2],
     method: &str,
@@ -52,6 +57,10 @@ impl History {
 
     pub fn snapshot(&mut self, hour: u64, sample: &Value) -> Value {
         self.sample(hour, counters(sample));
+        self.current(sample)
+    }
+
+    pub fn current(&mut self, sample: &Value) -> Value {
         json!({"rate":rate(sample), "total":self.totals(sample)})
     }
 
@@ -159,6 +168,24 @@ mod tests {
             .is_err()
         );
         Ok(())
+    }
+
+    #[test]
+    fn sampler_and_reads_share_the_last_counter_across_hour_boundaries() {
+        let mut history = [History::default(), History::default()];
+        let total = json!({"upTotal":500});
+        let proxy = json!({"upTotal":100});
+        record(&mut history, 8, &total, &proxy);
+        history[0].snapshot(8, &total);
+        record(&mut history, 9, &json!({"upTotal":550}), &proxy);
+        assert_eq!(
+            history[0].rows(9),
+            json!([
+                {"hour":9, "up":50, "down":0}, {"hour":8, "up":500, "down":0}
+            ])
+        );
+        assert_eq!(history[1].rows(9)[0]["up"], 0);
+        assert_eq!(history[1].rows(9)[1]["up"], 100);
     }
 
     #[test]

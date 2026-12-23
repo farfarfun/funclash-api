@@ -168,6 +168,12 @@ pub(super) struct Activity {
 }
 
 impl Activity {
+    #[cfg(test)]
+    pub(super) fn assert_subscribed(&self, engine: &Engine) {
+        assert!(self.dns.events.same_channel(&engine.subscribe_dns()));
+        assert!(self.requests.events.same_channel(&engine.subscribe_connections()));
+    }
+
     pub fn invalidate(&mut self) {
         self.live = Live::default();
     }

@@ -7,50 +7,7 @@ pub fn string(value: &Value) -> Result<&str> {
     value.as_str().context("invalid_arguments")
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PanelPermission {
-    OwnerRead,
-    OwnerWrite,
-    Read,
-    Write,
-}
-
-pub fn permission(method: &str) -> Option<PanelPermission> {
-    use PanelPermission::*;
-    Some(match method {
-        "panel.audit" | "panel.devices" => OwnerRead,
-        "panel.pair" | "panel.revoke" => OwnerWrite,
-        "panel.getStartTime"
-        | "panel.activity"
-        | "panel.getProviders"
-        | "panel.getDnsOverrides"
-        | "panel.getAddedRules"
-        | "panel.delays"
-        | "getProxies"
-        | "getTraffic"
-        | "getTotalTraffic"
-        | "getTrafficSnapshot" => Read,
-        "panel.setWebDav"
-        | "panel.setWebDavAuto"
-        | "panel.backupSubscriptions"
-        | "panel.restoreSubscriptions"
-        | "panel.updateProvider"
-        | "panel.editSubscription"
-        | "panel.importSubscription"
-        | "panel.updateSubscription"
-        | "panel.activateProfile"
-        | "panel.rollbackSubscription"
-        | "panel.deleteSubscription"
-        | "panel.setDnsOverrides"
-        | "panel.setAddedRules"
-        | "panel.selectProxy"
-        | "panel.setMode"
-        | "panel.setRunning"
-        | "panel.applyProfile"
-        | "panel.restartCore" => Write,
-        _ => return None,
-    })
-}
+pub use funclash_profile::panel::{PanelPermission, permission};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Channel {
@@ -84,6 +41,13 @@ fn error_code(channel: Channel, message: &str) -> &'static str {
 }
 
 impl Channel {
+    pub fn event(self, name: &str, data: Value) -> Value {
+        match self {
+            Self::Native => json!({"method":"message","arguments":[{"type":name,"data":data}]}),
+            Self::Panel => json!({(name):data}),
+        }
+    }
+
     pub fn reply(self, id: &Value, method: &str, result: Result<Value>) -> Value {
         let mut reply = match result {
             Ok(value) => json!({"result":value}),
@@ -133,6 +97,18 @@ impl Channel {
 mod tests {
     use super::*;
     use anyhow::anyhow;
+
+    #[test]
+    fn events_keep_the_existing_wire_shapes_without_a_request_id() {
+        assert_eq!(
+            Channel::Native.event("routeChanged", json!({"picks":{}})),
+            json!({"method":"message","arguments":[{"type":"routeChanged","data":{"picks":{}}}]})
+        );
+        assert_eq!(
+            Channel::Panel.event("traffic", json!({"rate":{}})),
+            json!({"traffic":{"rate":{}}})
+        );
+    }
 
     #[test]
     fn compatible_response_envelopes_keep_native_message_methods_and_redact_panel_errors() {
