@@ -112,6 +112,16 @@ fn update_group(group: &mut Value, names: &Names, providers: &Names) {
         map.insert("include-all-proxies".into(), true.into());
     }
     map.shift_remove("include-all-providers");
+    normalize_text(map, names);
+    for (key, table) in [("proxies", names), ("use", providers)] {
+        if let Some(list) = map.get_mut(key) {
+            *list = json!(renamed_list(list, table));
+        }
+    }
+    normalize_positions(map, providers);
+}
+
+pub(super) fn normalize_text(map: &mut Fields, names: &Names) {
     for key in [
         "name",
         "url",
@@ -133,11 +143,9 @@ fn update_group(group: &mut Value, names: &Names, providers: &Names) {
             };
         }
     }
-    for (key, table) in [("proxies", names), ("use", providers)] {
-        if let Some(list) = map.get_mut(key) {
-            *list = json!(renamed_list(list, table));
-        }
-    }
+}
+
+pub(super) fn normalize_positions(map: &mut Fields, providers: &Names) {
     if let Some(Value::Object(positions)) = map.shift_remove("use-position") {
         let count = map
             .get("proxies")

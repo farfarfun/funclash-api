@@ -48,7 +48,7 @@ fn section<'a>(map: &'a mut Fields, key: &str) -> &'a mut Fields {
     item.as_object_mut().unwrap()
 }
 
-fn split_servers(value: &mut Value) {
+pub(crate) fn split_servers(value: &mut Value) {
     if let Some(text) = value.as_str() {
         let parts: Vec<_> = text
             .split([',', ' ', ';'])
@@ -420,7 +420,21 @@ pub fn prepare(request: &str) -> Result<Value, &'static str> {
         safe_mode(&mut raw);
     }
     if !req.proxy_groups.is_empty() {
-        raw.insert("proxy-groups".into(), Value::Array(req.proxy_groups));
+        raw.insert(
+            "proxy-groups".into(),
+            Value::Array(
+                req.proxy_groups
+                    .into_iter()
+                    .map(|group| {
+                        if group.get("id").is_some() {
+                            crate::profile::editor::definition(&group)
+                        } else {
+                            group
+                        }
+                    })
+                    .collect(),
+            ),
+        );
     }
     if req.rules.is_empty() {
         let rules = raw.entry("rules").or_insert(Value::Null);
