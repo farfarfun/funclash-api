@@ -47,7 +47,7 @@ fn split_servers(value: &mut Value) {
     }
 }
 
-fn selected(overrides: &Value, name: &str, keep_empty: bool) -> Fields {
+pub(crate) fn selected(overrides: &Value, name: &str, keep_empty: bool) -> Fields {
     let mut fields = Fields::new();
     let values = &overrides[name];
     let keys = &overrides[format!("{name}-override-keys")];

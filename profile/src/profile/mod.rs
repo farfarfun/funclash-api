@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 mod import;
 pub use import::plan_import;
+pub(crate) use import::resolve;
 mod order;
 pub use order::MAX_CONCURRENT;
 pub(crate) use order::{group_order, selection};
