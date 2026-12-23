@@ -17,30 +17,8 @@ impl Profile {
     }
 
     pub fn set_dns(&mut self, args: &Value) -> Result<()> {
-        ensure!(
-            args["revision"].as_u64() == Some(self.dns_revision),
-            "stale DNS settings"
-        );
-        let dns = args["dns"].as_object().context("invalid DNS settings")?;
-        ensure!(
-            serde_json::to_vec(dns)?.len() <= 128 << 10,
-            "DNS settings too large"
-        );
-        for (key, value) in dns {
-            let valid = match key.as_str() {
-                "enable" | "ipv6" => value.is_boolean(),
-                "enhanced-mode" | "fake-ip-filter-mode" => value.is_string(),
-                "fake-ip-filter"
-                | "default-nameserver"
-                | "nameserver"
-                | "proxy-server-nameserver"
-                | "direct-nameserver" => value
-                    .as_array()
-                    .is_some_and(|values| values.iter().all(Value::is_string)),
-                _ => false,
-            };
-            ensure!(valid, "invalid DNS override");
-        }
+        let dns = funclash_profile::panel::dns_edit(args, self.dns_revision)
+            .map_err(anyhow::Error::msg)?;
         self.dns_revision = self
             .dns_revision
             .checked_add(1)
@@ -54,21 +32,8 @@ impl Profile {
     }
 
     pub fn set_rules(&mut self, args: &Value) -> Result<()> {
-        ensure!(
-            args["revision"].as_u64() == Some(self.rule_revision),
-            "stale rules"
-        );
-        let rules: Vec<String> = serde_json::from_value(args["rules"].clone())?;
-        ensure!(
-            rules.len() <= 1024 && rules.iter().map(String::len).sum::<usize>() <= 128 << 10,
-            "too many added rules"
-        );
-        ensure!(
-            rules
-                .iter()
-                .all(|r| !r.trim().is_empty() && !r.contains(['\n', '\r'])),
-            "invalid rule"
-        );
+        let rules = funclash_profile::panel::rule_edit(args, self.rule_revision)
+            .map_err(anyhow::Error::msg)?;
         self.rule_revision = self
             .rule_revision
             .checked_add(1)

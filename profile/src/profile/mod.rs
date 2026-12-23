@@ -14,8 +14,8 @@ mod proxy;
 mod relaxed;
 mod rules;
 mod subscription;
+pub use rules::{checked_rule, prepend_rules, stored_rule};
 pub(crate) use rules::{edit, render};
-pub use rules::{prepend_rules, stored_rule};
 pub use subscription::{convert_share_links, convert_subscription};
 
 pub fn allocate_names(names: Vec<String>, reserved: Vec<String>) -> Vec<String> {

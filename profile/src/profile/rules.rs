@@ -57,6 +57,11 @@ pub fn prepend_rules(
     Ok(())
 }
 
+pub fn checked_rule(line: &str) -> Option<Value> {
+    let item = parse(line, true)?;
+    save_error(&item).is_none().then_some(item)
+}
+
 pub fn stored_rule(line: &str) -> Value {
     parse(line, false).unwrap()
 }

@@ -10,6 +10,7 @@ mod dav;
 pub use dav::DavRequest;
 mod legacy;
 mod migration;
+mod panel;
 mod recovery;
 mod references;
 mod refresh;

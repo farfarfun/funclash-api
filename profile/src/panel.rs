@@ -76,9 +76,18 @@ pub enum PanelPermission {
 fn shared(method: &str) -> Option<PanelPermission> {
     use PanelPermission::*;
     Some(match method {
-        "panel.activity" | "panel.delays" | "panel.getStartTime" | "getProxies" | "getTraffic"
-        | "getTotalTraffic" | "getTrafficSnapshot" => Read,
-        "panel.activateProfile"
+        "panel.getDnsOverrides"
+        | "panel.getAddedRules"
+        | "panel.activity"
+        | "panel.delays"
+        | "panel.getStartTime"
+        | "getProxies"
+        | "getTraffic"
+        | "getTotalTraffic"
+        | "getTrafficSnapshot" => Read,
+        "panel.setAddedRules"
+        | "panel.setDnsOverrides"
+        | "panel.activateProfile"
         | "panel.selectProxy"
         | "panel.setRunning"
         | "panel.applyProfile"
@@ -98,14 +107,12 @@ pub fn permission(method: &str) -> Option<PanelPermission> {
     Some(match method {
         "panel.audit" | "panel.devices" => OwnerRead,
         "panel.pair" | "panel.revoke" => OwnerWrite,
-        "panel.getProviders" | "panel.getDnsOverrides" | "panel.getAddedRules" => Read,
+        "panel.getProviders" => Read,
         "panel.setWebDav"
         | "panel.setWebDavAuto"
         | "panel.backupSubscriptions"
         | "panel.restoreSubscriptions"
-        | "panel.updateProvider"
-        | "panel.setDnsOverrides"
-        | "panel.setAddedRules" => Write,
+        | "panel.updateProvider" => Write,
         _ => return shared(method),
     })
 }
@@ -120,6 +127,65 @@ pub fn accepts_target(method: &str, id: &str, active: Option<&str>, profiles: &[
         "panel.activateProfile" => profiles.iter().any(|profile| profile == id),
         _ => false,
     }
+}
+
+pub fn dns_edit(
+    args: &Value,
+    revision: u64,
+) -> Result<&serde_json::Map<String, Value>, &'static str> {
+    if args["revision"].as_u64() != Some(revision) {
+        return Err("stale DNS settings");
+    }
+    let dns = args["dns"].as_object().ok_or("invalid DNS settings")?;
+    if args["dns"].to_string().len() > 128 << 10 {
+        return Err("DNS settings too large");
+    }
+    for (key, value) in dns {
+        let valid = match key.as_str() {
+            "enable" | "ipv6" => value.is_boolean(),
+            "enhanced-mode" => matches!(
+                value.as_str(),
+                Some("fake-ip" | "redir-host" | "normal" | "hosts")
+            ),
+            "fake-ip-filter-mode" => {
+                matches!(value.as_str(), Some("blacklist" | "whitelist" | "rule"))
+            }
+            "fake-ip-filter"
+            | "default-nameserver"
+            | "nameserver"
+            | "proxy-server-nameserver"
+            | "direct-nameserver" => value
+                .as_array()
+                .is_some_and(|items| items.iter().all(Value::is_string)),
+            _ => false,
+        };
+        if !valid {
+            return Err("invalid DNS override");
+        }
+    }
+    Ok(dns)
+}
+
+pub fn rule_edit(args: &Value, revision: u64) -> Result<Vec<String>, &'static str> {
+    if args["revision"].as_u64() != Some(revision) {
+        return Err("stale rules");
+    }
+    let rules = args["rules"].as_array().ok_or("invalid rule")?;
+    if rules.len() > 1024 {
+        return Err("too many added rules");
+    }
+    let mut bytes = 0;
+    rules
+        .iter()
+        .map(|value| {
+            let line = value.as_str().ok_or("invalid rule")?;
+            bytes += line.len();
+            if bytes > 128 << 10 || line.trim().is_empty() || line.contains(['\n', '\r']) {
+                return Err("invalid rule");
+            }
+            Ok(line.to_owned())
+        })
+        .collect()
 }
 
 #[cfg(test)]

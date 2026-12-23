@@ -317,6 +317,19 @@ pub(crate) fn plan(input: &Value) -> Option<Value> {
         "live" => return project(input, true),
         "setup" => return project(input, false),
         "tun" => return tunnel(input),
+        "profileDns" => {
+            let mut settings = input["global"].clone();
+            let local = crate::runtime::selected(&input["local"], "dns", true);
+            let mut keys = settings["dns-override-keys"].as_array()?.clone();
+            for name in local.keys() {
+                if !keys.iter().any(|v| v == name) {
+                    keys.push(json!(name));
+                }
+            }
+            settings["dns-override-keys"] = Value::Array(keys);
+            crate::merge_dns(settings["dns"].as_object_mut()?, local);
+            settings
+        }
         "settings" => return setting_change(input),
         "restartVpn" => json!(
             !input["running"].is_null()

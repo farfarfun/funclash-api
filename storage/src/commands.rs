@@ -25,6 +25,7 @@ fn column(db: &Connection, sql: &str, arg: Option<String>) -> Result<Value> {
 pub fn read(db: &Connection, command: &crate::contract::Command, args: &Value) -> Result<Value> {
     let table = command.table;
     match command.action {
+        "readSubscriptionPolicy" => crate::panel::policy(db, args, false),
         "revision" => Ok(revision(db)?.into()),
         "draftSubscription" => crate::subscriptions::draft(db, args),
         "preview" => crate::recovery::preview(db, args),
@@ -104,6 +105,7 @@ pub fn write(db: &Connection, command: &crate::contract::Command, args: &Value) 
         "activateSubscription" | "deleteSubscription" | "resumeSubscriptions" => {
             return crate::subscriptions::transition(db, args)
         }
+        "editSubscriptionPolicy" => return crate::panel::policy(db, args, true),
         "confirmSelection" => {
             let id = number(args, "id")?;
             let group = text(args, "group")?;

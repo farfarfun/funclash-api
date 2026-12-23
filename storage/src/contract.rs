@@ -35,6 +35,8 @@ impl Command {
             "preview" => ("preview", ""),
             "beginRefresh" | "endRefresh" | "stageRollback" | "commitRefresh"
             | "commitRollback" => ("refresh", "Profiles"),
+            "readSubscriptionPolicy" => ("readSubscriptionPolicy", ""),
+            "editSubscriptionPolicy" => ("editSubscriptionPolicy", "*"),
             "draftSubscription" => ("draftSubscription", ""),
             "activateSubscription" => ("activateSubscription", "CurrentProfile"),
             "deleteSubscription" => ("deleteSubscription", "*"),
@@ -98,6 +100,7 @@ impl Command {
         matches!(
             self.action,
             "revision"
+                | "readSubscriptionPolicy"
                 | "preview"
                 | "draftSubscription"
                 | "query"
