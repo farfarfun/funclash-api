@@ -17,8 +17,8 @@ const messages = new Map();
 await new Promise((resolve, reject) => {
   const timer = setTimeout(() => reject(new Error('worker did not respond')), 15000);
   self.postMessage = ([id, result]) => {
-    messages.set(id, JSON.parse(result));
-    if (messages.size === 6) {
+    messages.set(id, id === 7 ? result : JSON.parse(result));
+    if (messages.size === 8) {
       clearTimeout(timer);
       resolve();
     }
@@ -28,7 +28,10 @@ await new Promise((resolve, reject) => {
    JSON.stringify({op: 'selection', groups: {Main: request.proxies.Main},
        selected: {Main: names[0]}, defaultUrl: 'a', delays: request.delays}),
    JSON.stringify({op: 'selection', groups: {Main: request.proxies.Main},
-       selected: {Main: names[0]}, defaultUrl: 'a', batches: [{names: ['Main', ...names]}]})]
+       selected: {Main: names[0]}, defaultUrl: 'a', batches: [{names: ['Main', ...names]}]}),
+   JSON.stringify({op: 'activity', kind: 'logs', query: 'error dial', rows: [
+       {LogLevel: 'info', Payload: 'dial'}, {LogLevel: 'error', Payload: 'DIAL example'}]}),
+   JSON.stringify({op: 'logSummary', rows: [['invalid', 'error'], ['-', 'error']]})]
     .forEach((text, id) => self.onmessage({data: [id, text]}));
 });
 assert.deepEqual(messages.get(0), [['Main', [names.at(-1), ...names.slice(1, -1), names[0]]]]);
@@ -39,3 +42,5 @@ assert.deepEqual(messages.get(4).selections.Main, [names[0], names[0], null]);
 assert.deepEqual(messages.get(4).hidden, {});
 assert.equal(messages.get(5).probes.length, names.length);
 assert.deepEqual(messages.get(5).probes[0], [names[0], 'a']);
+assert.deepEqual(messages.get(6), [1]);
+assert.equal(messages.get(7), 'minute,level,count\n-,error,2');

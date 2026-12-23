@@ -1,5 +1,6 @@
 use md5::{Digest, Md5};
 
+mod activity;
 pub mod panel;
 pub mod profile;
 mod quality;
@@ -14,6 +15,8 @@ mod yaml;
 pub fn process_request(request: &str) -> Option<String> {
     let request: serde_json::Value = serde_json::from_str(request).ok()?;
     match request["op"].as_str()? {
+        "activity" => activity::filter(&request),
+        "logSummary" => activity::summary(&request),
         "groups" => profile::group_order(&request),
         "selection" => Some(profile::selection(&request)?.to_string()),
         "quality" => Some(quality::advance(&request)?.to_string()),

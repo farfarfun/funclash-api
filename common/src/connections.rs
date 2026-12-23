@@ -72,6 +72,26 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn first_sample_orders_by_traffic_and_start_then_active_rows_take_priority() {
+        let mut ranker = Ranker::default();
+        let now = Instant::now();
+        let mut rows = [
+            json!({"id":"a","download":100,"upload":10,"start":"2026-01-01T00:00:00Z"}),
+            json!({"id":"b","download":900,"start":"2025-01-01T00:00:00Z"}),
+            json!({"id":"c","upload":110,"start":"2026-02-01T00:00:00Z"}),
+        ];
+        ranker.rank(&mut rows, now);
+        assert_eq!(rows.each_ref().map(|row| row["id"].as_str().unwrap()), ["b", "c", "a"]);
+        assert!(rows.iter().all(|row| row["downloadSpeed"] == 0));
+        rows[2]["download"] = json!(4100);
+        rows[2]["upload"] = json!(1010);
+        ranker.rank(&mut rows, now + Duration::from_secs(2));
+        assert_eq!(rows[0]["id"], "a");
+        assert_eq!(rows[0]["downloadSpeed"], 2000);
+        assert_eq!(rows[0]["uploadSpeed"], 500);
+    }
+
+    #[test]
     fn rank_keeps_similar_speeds_stable_and_drops_closed_ids() {
         let mut ranker = Ranker::default();
         let start = Instant::now();
