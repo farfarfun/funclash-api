@@ -1,0 +1,109 @@
+use md5::{Digest, Md5};
+
+pub mod profile;
+#[cfg(feature = "script")]
+pub mod script;
+
+pub fn digest(yaml: &[u8]) -> String {
+    format!("{:x}", Md5::digest(yaml))
+}
+
+pub fn assemble_profile(
+    before: Vec<u8>,
+    rules: Vec<u8>,
+    rule_count: u32,
+    after: Vec<u8>,
+    added: Vec<(String, bool)>,
+    match_target: Option<String>,
+) -> Option<(PreparedProfile, String)> {
+    let yaml = crate::profile::assemble(
+        before,
+        &rules,
+        rule_count,
+        &after,
+        added,
+        match_target.as_deref(),
+    )?;
+    let digest = digest(&yaml);
+    Some((PreparedProfile { yaml }, digest))
+}
+
+pub struct PreparedProfile {
+    yaml: Vec<u8>,
+}
+
+impl PreparedProfile {
+    pub fn preview(&self) -> Result<String, String> {
+        String::from_utf8(self.yaml.clone()).map_err(|e| e.to_string())
+    }
+
+    pub fn write_to(&self, path: String) -> Result<(), String> {
+        use std::io::Write;
+        let mut file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+        file.write_all(&self.yaml)
+            .and_then(|_| file.sync_all())
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[derive(Default)]
+pub struct LogSummary {
+    positions: std::collections::HashMap<(String, String), usize>,
+    counts: Vec<u64>,
+}
+
+impl LogSummary {
+    pub fn append(&mut self, entries: Vec<(String, String)>) {
+        for (minute, level) in entries {
+            if !matches!(
+                level.as_str(),
+                "debug" | "info" | "warning" | "error" | "silent"
+            ) {
+                continue;
+            }
+            let minute = if minute.len() == 16
+                && minute.bytes().enumerate().all(|(i, byte)| match i {
+                    4 | 7 => byte == b'-',
+                    10 => byte == b'T',
+                    13 => byte == b':',
+                    _ => byte.is_ascii_digit(),
+                }) {
+                minute
+            } else {
+                "-".into()
+            };
+            let index = self.positions.entry((minute, level)).or_insert_with(|| {
+                self.counts.push(0);
+                self.counts.len() - 1
+            });
+            self.counts[*index] += 1;
+        }
+    }
+
+    pub fn csv(&self) -> String {
+        let mut rows = vec![String::new(); self.counts.len() + 1];
+        rows[0] = "minute,level,count".into();
+        for ((minute, level), &index) in &self.positions {
+            rows[index + 1] = format!("{minute},{level},{}", self.counts[index]);
+        }
+        rows.join("\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summary_preserves_order_across_batches_and_excludes_untrusted_text() {
+        let mut summary = LogSummary::default();
+        let row = ("2026-12-22T11:00".to_string(), "info".to_string());
+        summary.append(vec![row.clone(), ("secret".into(), "error".into())]);
+        summary.append(vec![("private".into(), "token".into()), row]);
+        assert_eq!(
+            summary.csv(),
+            "minute,level,count\n2026-12-22T11:00,info,2\n-,error,1"
+        );
+        assert_eq!(LogSummary::default().csv(), "minute,level,count");
+    }
+}

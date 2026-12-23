@@ -1,0 +1,18 @@
+[package]
+name = "funclash-profile"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[features]
+script = ["dep:rquickjs"]
+
+[dependencies]
+base64 = "0.22"
+md-5 = "0.10.6"
+rquickjs = { version = "0.12", optional = true, default-features = false }
+serde_json = "1"
+
+[target.'cfg(target_os = "android")'.dependencies]
+rquickjs = { version = "0.12", optional = true, default-features = false, features = ["bindgen"] }

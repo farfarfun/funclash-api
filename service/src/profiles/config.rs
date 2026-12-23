@@ -1,4 +1,5 @@
 use super::*;
+use funclash_profile::profile::{match_target, placeholder_range};
 
 const ROUTING_KEYS: &[&str] = &[
     "proxy-groups",
@@ -9,34 +10,6 @@ const ROUTING_KEYS: &[&str] = &[
     "proxy-providers",
     "rule-providers",
 ];
-
-fn trim_field(text: &str) -> &str {
-    text.trim_matches(|ch: char| ch.is_whitespace() || ch == '\u{feff}')
-}
-
-fn match_target(line: &str) -> Option<&str> {
-    let (kind, rest) = line.split_once(',')?;
-    let name = trim_field(rest.split(',').next()?);
-    (trim_field(kind).eq_ignore_ascii_case("MATCH") && !name.is_empty()).then_some(name)
-}
-
-fn placeholder(line: &str) -> Option<std::ops::Range<usize>> {
-    let (kind, rest) = line.split_once(',')?;
-    let policy = match trim_field(kind).to_ascii_uppercase().as_str() {
-        "SUB-RULE" => return None,
-        "MATCH" => rest,
-        "AND" | "OR" | "NOT" | "DOMAIN-REGEX" | "PROCESS-NAME-REGEX" | "PROCESS-PATH-REGEX" => {
-            rest.rsplit_once(',')?.1
-        }
-        _ => rest.split_once(',')?.1,
-    };
-    let field = policy.split(',').next()?;
-    if !trim_field(field).eq_ignore_ascii_case("MATCH") {
-        return None;
-    }
-    let start = line.len() - policy.len();
-    Some(start..start + field.len())
-}
 
 impl Profile {
     pub fn dns_overrides(&self) -> Value {
@@ -206,7 +179,7 @@ impl Profile {
             let mut added = Vec::with_capacity(self.added_rules.len());
             for rule in self.added_rules.iter() {
                 let mut line = rule.clone();
-                if let Some(range) = placeholder(rule) {
+                if let Some(range) = placeholder_range(rule) {
                     target = target.or_else(|| originals.find_map(match_target));
                     line.replace_range(range, target.context("no MATCH rule")?);
                 }

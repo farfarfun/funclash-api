@@ -6,6 +6,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+funclash-profile = { path = "../profile" }
 funclash-common = { path = "../common" }
 funroute = { path = "../../funroute" }
 anyhow = "1"
