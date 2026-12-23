@@ -81,8 +81,12 @@ pub(super) fn now() -> u64 {
 
 impl Profile {
     pub fn due(&self, time: u64) -> bool {
-        self.settings.auto_update
-            && time.saturating_sub(self.updated) >= u64::from(self.settings.interval_minutes) * 60_000
+        funclash_profile::updates::due(
+            self.settings.auto_update,
+            Some(self.updated.try_into().unwrap_or(i64::MAX)),
+            i64::from(self.settings.interval_minutes) * 60_000,
+            time.try_into().unwrap_or(i64::MAX),
+        )
     }
 
     pub fn same_routing(&self, other: &Self) -> bool {
