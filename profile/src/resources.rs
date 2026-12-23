@@ -46,7 +46,10 @@ pub fn plan(input: &Value) -> Option<Value> {
             if input["type"] != "Rule" || input["vehicle"] != "File" || !input["path"].is_string() {
                 return Some(Value::Null);
             }
-            let entries = input["entries"].as_array()?;
+            let Some(entries) = input.get("entries") else {
+                return Some(json!("lookup"));
+            };
+            let entries = entries.as_array()?;
             Some(json!(entries.iter().position(|entry| entry["remote"]
                 == true
                 && entry["path"] == input["path"])))
@@ -103,6 +106,16 @@ mod tests {
             plan(&request).unwrap(),
             json!({"stale":true,"discard":false})
         );
+    }
+
+    #[test]
+    fn only_rule_files_need_a_local_store_lookup() {
+        let mut input = json!({"action":"external","type":"Proxy","vehicle":"File","path":"a"});
+        assert_eq!(plan(&input), Some(Value::Null));
+        input["type"] = json!("Rule");
+        assert_eq!(plan(&input), Some(json!("lookup")));
+        input["entries"] = json!([{"remote":true,"path":"a"}]);
+        assert_eq!(plan(&input), Some(json!(0)));
     }
 
     #[test]
