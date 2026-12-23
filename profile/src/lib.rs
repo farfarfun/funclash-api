@@ -2,6 +2,7 @@ use md5::{Digest, Md5};
 
 mod activity;
 pub mod panel;
+pub mod picks;
 pub mod profile;
 mod quality;
 mod resources;

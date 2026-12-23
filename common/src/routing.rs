@@ -86,9 +86,14 @@ pub fn groups(config: &Value) -> Vec<&str> {
     groups
 }
 
-pub fn proxies(nodes: Value, config: &Value) -> Value {
+pub fn proxies(mut nodes: Value, config: &Value) -> Value {
     let mut names = groups(config);
     names.retain(|&name| nodes[name]["all"].is_array());
+    for &name in &names {
+        if !nodes[name]["hidden"].is_boolean() {
+            nodes[name]["hidden"] = (name == "GLOBAL").into();
+        }
+    }
     let mut response = json!({"all":names});
     response["proxies"] = nodes;
     response
@@ -126,7 +131,10 @@ mod tests {
         normalize(&mut config).unwrap();
         assert_eq!(config, once);
         let nodes = json!({"A":{"all":[]},"B":{"all":[]},"GLOBAL":{"all":[]}});
-        assert_eq!(proxies(nodes, &config)["all"], json!(["GLOBAL","B","A"]));
+        let response = proxies(nodes, &config);
+        assert_eq!(response["all"], json!(["GLOBAL","B","A"]));
+        assert_eq!(response["proxies"]["GLOBAL"]["hidden"],true);
+        assert_eq!(response["proxies"]["B"]["hidden"],false);
         let mut picks = Vec::new();
         restore(&json!({"A":"node","B":null}), |group, member| {
             picks.push(format!("{group}/{member}"));
