@@ -163,3 +163,134 @@ mod tests {
         );
     }
 }
+
+pub fn transition(db: &Connection, input: &Value) -> Result<Value> {
+    use rusqlite::OptionalExtension;
+    let current: Option<Option<i64>> = db
+        .query_row(
+            "SELECT active FROM subscription_state WHERE slot=1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let fallback = input["active"].as_i64();
+    let active = current.unwrap_or(fallback);
+    let ids = db
+        .prepare(r#"SELECT id FROM profiles ORDER BY "order" NULLS LAST,id"#)?
+        .query_map([], |r| r.get::<_, i64>(0))?
+        .collect::<Result<Vec<_>>>()?;
+    let (next, stop) = if input["op"] == "resumeSubscriptions" {
+        let selected = if input["reset"] == true {
+            fallback
+        } else {
+            active
+        };
+        (
+            selected.and_then(|id| {
+                if ids.contains(&id) {
+                    Some(id)
+                } else {
+                    ids.first().copied()
+                }
+            }),
+            false,
+        )
+    } else {
+        let id = input["id"].as_i64().ok_or(Error::InvalidQuery)?;
+        let remove = input["op"] == "deleteSubscription";
+        let plan = funclash_profile::updates::transition(active, ids.into_iter(), id, remove)
+            .ok_or(Error::InvalidQuery)?;
+        if remove {
+            let profile = rows::query(db, "profiles", "id", &json!(id))?
+                .pop()
+                .ok_or(Error::InvalidQuery)?;
+            if profile["type"] != "custom" {
+                let raw = profile["label"].as_str().unwrap_or_default().trim();
+                let source = profile["url"].as_str().and_then(|url| Url::parse(url).ok());
+                let number = id.to_string();
+                let label = if raw.is_empty() {
+                    source.as_ref().and_then(Url::host_str).unwrap_or(&number)
+                } else {
+                    raw
+                };
+                let users = references::using(db, "proxy", label)?;
+                if users
+                    .as_array()
+                    .ok_or(Error::InvalidQuery)?
+                    .iter()
+                    .any(|user| *user != id)
+                {
+                    return Err(Error::InvalidQuery);
+                }
+            }
+            rows::remove(db, "profiles", &json!([id]))?;
+            db.execute("INSERT OR IGNORE INTO pending_cleanup(id) VALUES(?)", [id])?;
+        }
+        (plan.active, plan.stop)
+    };
+    db.execute(
+        "INSERT OR REPLACE INTO subscription_state(slot, active) VALUES(1,?)",
+        [next],
+    )?;
+    Ok(json!({"active":next,"stop":stop}))
+}
+
+fn remove_files(home: &std::path::Path, id: i64) -> std::io::Result<()> {
+    use std::{fs, io};
+    let profiles = home.join("profiles");
+    for (parent, name, folder) in [
+        (profiles.clone(), format!("{id}.yaml"), false),
+        (profiles.join("providers"), id.to_string(), true),
+    ] {
+        if !parent.try_exists()? {
+            continue;
+        }
+        if parent.canonicalize()? != parent {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let path = parent.join(name);
+        let removed = if folder {
+            fs::remove_dir_all(path)
+        } else {
+            fs::remove_file(path)
+        };
+        if let Err(e) = removed {
+            if e.kind() != io::ErrorKind::NotFound {
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn clean(db: &mut Connection) {
+    let Some(home) = db
+        .path()
+        .map(std::path::Path::new)
+        .filter(|p| p.file_name().is_some_and(|name| name == "database.sqlite"))
+        .and_then(|p| p.parent()?.canonicalize().ok())
+    else {
+        return;
+    };
+    let Ok(tx) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
+        return;
+    };
+    let pending = (|| -> Result<Vec<(i64, bool)>> {
+        let mut stmt = tx.prepare(
+            "SELECT q.id,p.id IS NOT NULL FROM pending_cleanup q LEFT JOIN profiles p ON p.id=q.id",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect()
+    })();
+    for (id, reused) in pending.unwrap_or_default() {
+        if reused || remove_files(&home, id).is_ok() {
+            if tx
+                .execute("DELETE FROM pending_cleanup WHERE id=?", [id])
+                .is_err()
+            {
+                return;
+            }
+        }
+    }
+    let _ = tx.commit();
+}

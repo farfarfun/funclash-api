@@ -54,6 +54,12 @@ impl Store {
             }
             tx.commit().map_err(|_| "cannot commit local data")?;
             files.commit();
+            if matches!(
+                operation.action,
+                "deleteSubscription" | "resumeSubscriptions"
+            ) {
+                subscriptions::clean(&mut db);
+            }
             operation.response(result)
         } else {
             commands::read(&db, &operation, &input).map_err(|_| "cannot read local data")?
@@ -76,6 +82,71 @@ mod tests {
 
     fn call(store: &Store, request: Value) -> Value {
         serde_json::from_str(&store.request(&request.to_string()).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn subscription_lifecycle_checks_references_and_retries_interrupted_cleanup() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!(
+            "fc-clean-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let profiles = root.join("profiles");
+        let cache = profiles.join("providers/1");
+        fs::create_dir_all(&cache).unwrap();
+        let path = root.join("database.sqlite");
+        let store = Store::open(path.to_str().unwrap()).unwrap();
+        let profile = |id, kind, name| json!({"id":id,"type":kind,"label":name,"url":"","extendType":"standard","autoUpdateDurationMillis":0,"autoUpdate":false,"selectedMap":{},"unfoldSet":[]});
+        call(
+            &store,
+            json!({"op":"saveProfiles","rows":[profile(1,"url","sub"),profile(2,"custom","custom"),profile(3,"file","last")]}),
+        );
+        call(
+            &store,
+            json!({"op":"saveProxyGroups","rows":[{"id":1,"profileId":2,"name":"G","type":"select","use":["sub"]}]}),
+        );
+        let delete = |id| json!({"op":"deleteSubscription","id":id});
+        let active = call(&store, json!({"op":"activateSubscription","id":1}));
+        assert_eq!(active["result"]["active"], 1);
+        assert!(store.request(&delete(1).to_string()).is_err());
+        assert_eq!(call(&store, delete(2))["result"]["active"], 1);
+        let file = profiles.join("1.yaml");
+        fs::create_dir(&file).unwrap();
+        assert_eq!(
+            call(&store, delete(1))["result"],
+            json!({"active":3,"stop":false})
+        );
+        drop(store);
+        fs::remove_dir(&file).unwrap();
+        fs::write(&file, b"orphan").unwrap();
+        let store = Store::open(path.to_str().unwrap()).unwrap();
+        assert!(file.exists());
+        let resume = json!({"op":"resumeSubscriptions","active":1});
+        assert_eq!(call(&store, resume.clone())["result"]["active"], 3);
+        assert!(!file.exists() && !cache.exists());
+        assert_eq!(
+            call(&store, delete(3))["result"],
+            json!({"active":null,"stop":true})
+        );
+        store
+            .0
+            .lock()
+            .unwrap()
+            .execute("INSERT INTO pending_cleanup VALUES(1)", [])
+            .unwrap();
+        fs::write(&file, b"new data").unwrap();
+        call(
+            &store,
+            json!({"op":"saveProfiles","rows":[profile(1,"url","reused")]}),
+        );
+        call(&store, resume);
+        assert_eq!(fs::read(&file).unwrap(), b"new data");
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -101,6 +101,9 @@ pub fn write(db: &Connection, command: &crate::contract::Command, args: &Value) 
     let before = db.total_changes();
     let mut changes = Value::Null;
     match command.action {
+        "activateSubscription" | "deleteSubscription" | "resumeSubscriptions" => {
+            return crate::subscriptions::transition(db, args)
+        }
         "confirmSelection" => {
             let id = number(args, "id")?;
             let group = text(args, "group")?;

@@ -371,8 +371,17 @@ impl Service {
         let current = &state.data;
         let mut next = current.clone();
         let reload = match method {
-            "panel.activateProfile" => {
-                next.active = Some(next.get(string(args)?)?.id.clone());
+            "panel.activateProfile" | "panel.deleteSubscription" => {
+                let id = string(args)?;
+                let remove = method == "panel.deleteSubscription";
+                let plan = funclash_profile::updates::transition(
+                    next.active.clone(), next.profiles.iter().map(|p| p.id.clone()), id.to_owned(), remove,
+                ).context("unknown profile")?;
+                if remove {
+                    next.profiles.retain(|p| p.id != id);
+                }
+                next.active = plan.active;
+                next.running &= !plan.stop;
                 next.active != current.active
             }
             "panel.rollbackSubscription" => {
@@ -386,16 +395,6 @@ impl Service {
                 old.retain_edits(profile);
                 *profile = old;
                 next.active.as_deref() == Some(id)
-            }
-            "panel.deleteSubscription" => {
-                let id = string(args)?;
-                next.get(id)?;
-                next.profiles.retain(|p| p.id != id);
-                if next.active.as_deref() == Some(id) {
-                    next.active = next.profiles.first().map(|p| p.id.clone());
-                    next.running &= next.active.is_some();
-                }
-                next.active != current.active
             }
             "panel.setDnsOverrides" => {
                 let id = string(&args["profileId"])?;

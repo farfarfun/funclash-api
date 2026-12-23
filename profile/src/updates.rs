@@ -10,6 +10,41 @@ use std::{
 const MAX_SNAPSHOT: u64 = 2 << 20;
 const HISTORY: usize = 8;
 
+pub struct Transition<T> {
+    pub active: Option<T>,
+    pub stop: bool,
+}
+
+pub fn transition<T: Eq>(
+    active: Option<T>,
+    ids: impl Iterator<Item = T>,
+    target: T,
+    remove: bool,
+) -> Option<Transition<T>> {
+    let mut first = None;
+    let mut found = false;
+    for id in ids {
+        if id == target {
+            found = true;
+        } else if first.is_none() {
+            first = Some(id);
+        }
+    }
+    if !found {
+        return None;
+    }
+    let change = active.as_ref() == Some(&target);
+    let stop = remove && change && first.is_none();
+    let active = if !remove {
+        Some(target)
+    } else if change {
+        first
+    } else {
+        active
+    };
+    Some(Transition { active, stop })
+}
+
 pub fn due(enabled: bool, updated: Option<i64>, interval: i64, now: i64) -> bool {
     enabled && updated.is_none_or(|at| now >= at.saturating_add(interval))
 }
@@ -53,14 +88,6 @@ pub(crate) fn plan(input: &Value) -> Option<String> {
         } else {
             "references"
         }),
-        "remove" => {
-            let change = input["active"] == input["id"].as_i64()?;
-            json!({"change":change,"next":input["first"],"stop":change && input["first"].is_null()})
-        }
-        "activate" => {
-            let id = input["id"].as_i64()?;
-            json!(input["exists"].as_bool()? && input["active"] != id)
-        }
         _ => return None,
     };
     Some(answer.to_string())
@@ -329,13 +356,15 @@ mod tests {
         assert_eq!(run(req.clone()), "references");
         req["apply"] = json!(false);
         assert_eq!(run(req), "skip");
-        assert_eq!(
-            run(json!({"action":"activate","id":3,"exists":false})),
-            false
-        );
-        assert_eq!(
-            run(json!({"action":"remove","id":3,"active":3}))["stop"],
-            true
+        let transition = |id, remove| transition(Some(2), [3, 2, 1].into_iter(), id, remove);
+        assert_eq!(transition(1, false).unwrap().active, Some(1));
+        assert_eq!(transition(1, true).unwrap().active, Some(2));
+        assert_eq!(transition(2, true).unwrap().active, Some(3));
+        assert!(transition(4, false).is_none());
+        assert!(
+            super::transition(Some(1), [1].into_iter(), 1, true)
+                .unwrap()
+                .stop
         );
     }
 

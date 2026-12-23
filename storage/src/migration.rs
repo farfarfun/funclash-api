@@ -216,6 +216,8 @@ pub fn migrate(db: &mut Connection) -> Result<()> {
             tx.execute_batch("UPDATE profiles SET extend_type='standard',match_target=NULL WHERE extend_type NOT IN ('standard','script')")?;
         }
     }
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS subscription_state(slot INTEGER PRIMARY KEY CHECK(slot=1),active INTEGER);
+        CREATE TABLE IF NOT EXISTS pending_cleanup(id INTEGER PRIMARY KEY)")?;
     if version != VERSION {
         tx.pragma_update(None, "user_version", VERSION)?;
     }
