@@ -5,6 +5,7 @@ use std::sync::Mutex;
 
 mod commands;
 mod contract;
+mod custom;
 mod dav;
 pub use dav::DavRequest;
 mod legacy;
@@ -16,13 +17,17 @@ mod rows;
 mod settings;
 mod subscriptions;
 
-pub struct Store(Mutex<Connection>, Mutex<refresh::Refreshes>);
+pub struct Store(
+    Mutex<Connection>,
+    Mutex<refresh::Refreshes>,
+    Mutex<Option<custom::Draft>>,
+);
 
 impl Store {
     pub fn open(path: &str) -> Result<Self, String> {
         let mut db = Connection::open(path).map_err(|_| "cannot open profile database")?;
         migration::migrate(&mut db).map_err(|_| "cannot upgrade profile database")?;
-        Ok(Self(Mutex::new(db), Mutex::default()))
+        Ok(Self(Mutex::new(db), Mutex::default(), Mutex::default()))
     }
 
     pub fn request(&self, request: &str) -> Result<String, String> {
@@ -31,7 +36,20 @@ impl Store {
         let operation =
             contract::Command::resolve(&mut input).ok_or("unknown storage operation")?;
         let mut db = self.0.lock().map_err(|_| "profile database unavailable")?;
-        let result = if operation.action == "settings" {
+        let result = if operation.action == "custom" {
+            let mut draft = self.2.lock().map_err(|_| "import unavailable")?;
+            if input["op"] == "previewCustom" {
+                custom::preview(&db, &input, &mut draft).map_err(|_| "invalid custom profile")?
+            } else {
+                let plan = draft
+                    .take_if(|p| p.accepts(&input))
+                    .ok_or("import expired")?;
+                let jobs = plan
+                    .commit(&mut db)
+                    .map_err(|_| "cannot commit custom profile")?;
+                operation.response(jobs)
+            }
+        } else if operation.action == "settings" {
             settings::execute(&db, &input)
                 .map_err(|_| "invalid or unavailable business settings")?
         } else if operation.action == "refresh" {

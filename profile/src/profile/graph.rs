@@ -196,6 +196,16 @@ impl<'a> Graph<'a> {
     }
 }
 
+pub fn acyclic(groups: &[Value], dialers: &Value) -> bool {
+    let groups: Vec<_> = groups.iter().collect();
+    let graph = Graph::new(&groups, dialers, None);
+    graph.edges.iter().enumerate().all(|(src, edges)| {
+        edges
+            .iter()
+            .all(|&to| graph.components[src] != graph.components[to])
+    })
+}
+
 fn payload(graph: &Graph, input: &Value) -> Option<Value> {
     let mut proxies = vec![];
     for item in input["definitions"].as_array()? {

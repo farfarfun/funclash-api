@@ -29,6 +29,7 @@ impl Command {
         }
         let name = input["op"].as_str()?;
         let (action, topic) = match name {
+            "previewCustom" | "importCustom" => ("custom", "*"),
             "validateSettings" | "loadSettings" | "saveSettings" => ("settings", ""),
             "revision" => ("revision", ""),
             "preview" => ("preview", ""),

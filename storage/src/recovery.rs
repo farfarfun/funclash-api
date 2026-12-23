@@ -134,6 +134,21 @@ impl Replacements {
         )
     }
 
+    pub fn add_content(&mut self, home: &Path, name: &str, content: &str) -> io::Result<()> {
+        use std::io::Write;
+        let home = home.canonicalize()?;
+        let dest = home.join(name);
+        let parent = dest.parent().ok_or_else(invalid)?;
+        fs::create_dir_all(parent)?;
+        if parent.canonicalize()? != parent {
+            return Err(invalid());
+        }
+        let mut file = File::create_new(&dest)?;
+        self.0.push((dest, None));
+        file.write_all(content.as_bytes())?;
+        file.sync_all()
+    }
+
     fn install(
         &mut self,
         source: &Path,
