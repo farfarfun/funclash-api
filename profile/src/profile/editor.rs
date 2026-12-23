@@ -192,6 +192,7 @@ fn overrides(input: &Value) -> Result<Value, &'static str> {
 pub(crate) fn edit(input: &Value) -> Value {
     let result = match input["action"].as_str() {
         Some("group") => group(input),
+        Some("relax") => super::relaxed::relax(input),
         Some("yaml") => Ok(yaml(&input["value"])),
         Some("overrides") => overrides(input),
         _ => Err("unknown editor operation"),
