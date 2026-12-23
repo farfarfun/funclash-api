@@ -15,6 +15,10 @@ pub(crate) fn plan(input: &Value) -> Option<Value> {
                 Value::Null
             }
         }
+        "mode" => match input["mode"].as_str()? {
+            "global" | "direct" | "rule" => input["mode"].clone(),
+            _ => Value::Null,
+        },
         "bridge" => {
             if input["upgrade"] != true {
                 json!(400)
@@ -72,12 +76,18 @@ pub enum PanelPermission {
 fn shared(method: &str) -> Option<PanelPermission> {
     use PanelPermission::*;
     Some(match method {
-        "panel.getStartTime" | "getProxies" | "getTraffic" | "getTotalTraffic"
-        | "getTrafficSnapshot" => Read,
+        "panel.activity" | "panel.delays" | "panel.getStartTime" | "getProxies" | "getTraffic"
+        | "getTotalTraffic" | "getTrafficSnapshot" => Read,
         "panel.activateProfile"
         | "panel.selectProxy"
         | "panel.setRunning"
         | "panel.applyProfile"
+        | "panel.editSubscription"
+        | "panel.importSubscription"
+        | "panel.updateSubscription"
+        | "panel.rollbackSubscription"
+        | "panel.deleteSubscription"
+        | "panel.setMode"
         | "panel.restartCore" => Write,
         _ => return None,
     })
@@ -88,62 +98,20 @@ pub fn permission(method: &str) -> Option<PanelPermission> {
     Some(match method {
         "panel.audit" | "panel.devices" => OwnerRead,
         "panel.pair" | "panel.revoke" => OwnerWrite,
-        "panel.activity"
-        | "panel.getProviders"
-        | "panel.getDnsOverrides"
-        | "panel.getAddedRules"
-        | "panel.delays" => Read,
+        "panel.getProviders" | "panel.getDnsOverrides" | "panel.getAddedRules" => Read,
         "panel.setWebDav"
         | "panel.setWebDavAuto"
         | "panel.backupSubscriptions"
         | "panel.restoreSubscriptions"
         | "panel.updateProvider"
-        | "panel.editSubscription"
-        | "panel.importSubscription"
-        | "panel.updateSubscription"
-        | "panel.rollbackSubscription"
-        | "panel.deleteSubscription"
         | "panel.setDnsOverrides"
-        | "panel.setAddedRules"
-        | "panel.setMode" => Write,
+        | "panel.setAddedRules" => Write,
         _ => return shared(method),
     })
 }
 
 pub fn desktop_allows(method: &str) -> bool {
     shared(method).is_some()
-        || matches!(
-            method,
-            "panel.nextProfileId"
-                | "getIsInit"
-                | "forceGc"
-                | "validateConfig"
-                | "decryptConfig"
-                | "validateProxies"
-                | "validateFilters"
-                | "convertProxies"
-                | "encodeShareLinks"
-                | "decodeShareLinks"
-                | "getConfig"
-                | "dumpRuleSet"
-                | "compileRuleSet"
-                | "asyncTestDelay"
-                | "probe"
-                | "outboundIp"
-                | "serviceCheck"
-                | "getConnections"
-                | "getConnectionCount"
-                | "closeConnections"
-                | "closeConnection"
-                | "getExternalProviders"
-                | "getExternalProvider"
-                | "updateGeoData"
-                | "updateExternalProvider"
-                | "sideLoadExternalProvider"
-                | "getMemoryStats"
-                | "clearEffect"
-                | "watchRoute"
-        )
 }
 
 pub fn accepts_target(method: &str, id: &str, active: Option<&str>, profiles: &[String]) -> bool {
@@ -164,11 +132,31 @@ mod tests {
             "getTrafficSnapshot",
             "panel.selectProxy",
             "panel.applyProfile",
+            "panel.setMode",
+            "panel.importSubscription",
+            "panel.activity",
         ] {
             assert!(desktop_allows(name) && permission(name).is_some());
         }
-        for name in ["getConfig", "decryptConfig", "panel.nextProfileId", "probe"] {
-            assert!(desktop_allows(name) && permission(name).is_none());
+        for name in [
+            "getConfig",
+            "validateConfig",
+            "decryptConfig",
+            "panel.nextProfileId",
+            "probe",
+            "compileRuleSet",
+            "dumpRuleSet",
+            "sideLoadExternalProvider",
+            "updateGeoData",
+            "clearEffect",
+            "getExternalProvider",
+            "getExternalProviders",
+            "getConnections",
+            "readPathAsBytes",
+            "safeDeletePath",
+            "writeConfig",
+        ] {
+            assert!(!desktop_allows(name) && permission(name).is_none());
         }
         for name in [
             "panel.devices",

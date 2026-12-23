@@ -1,4 +1,5 @@
 use super::*;
+use funclash_profile::activity::{connection, dns};
 use funclash_common::probe;
 use std::collections::VecDeque;
 use std::sync::OnceLock;
@@ -35,16 +36,6 @@ impl Recent {
             }
         }
     }
-}
-
-fn connection(item: &Value) -> Value {
-    let meta = &item["metadata"];
-    let host = meta["host"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| meta["destinationIP"].as_str().unwrap_or_default());
-    json!({"start":item["start"],"rule":item["rule"],"rulePayload":item["rulePayload"],
-        "host":host,"port":meta["destinationPort"],"type":meta["network"],"route":item["chains"][0],"up":item["upload"],"down":item["download"]})
 }
 
 #[derive(Default)]
@@ -189,7 +180,7 @@ impl Activity {
 
     fn drain(&mut self) {
         self.requests.drain(connection);
-        self.dns.drain(|item| json!({"host":item["domain"], "type":item["type"], "delay":item["delay"], "route":item["rcode"]}));
+        self.dns.drain(dns);
     }
 
     pub fn counts(&mut self) -> (u64, u64) {

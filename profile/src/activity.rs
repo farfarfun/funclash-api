@@ -1,4 +1,45 @@
-use serde_json::Value;
+use serde_json::{json, Value};
+
+pub fn connection(item: &Value) -> Value {
+    let meta = &item["metadata"];
+    let host = meta["host"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| text(&meta["destinationIP"]));
+    json!({"start":item["start"],"rule":item["rule"],"rulePayload":item["rulePayload"],
+        "host":host,"port":meta["destinationPort"],"type":meta["network"],"route":item["chains"][0],"up":item["upload"],"down":item["download"]})
+}
+
+pub fn dns(item: &Value) -> Value {
+    json!({"host":item["domain"], "type":item["type"], "delay":item["delay"], "route":item["rcode"]})
+}
+
+pub(crate) fn page(input: &Value) -> Option<Value> {
+    let kind = input["view"].as_str()?;
+    let rows = input["rows"].as_array()?;
+    let limit = match kind {
+        "live" => 200,
+        "requests" | "dns" => 100,
+        _ => return None,
+    };
+    Some(Value::Array(
+        rows.iter()
+            .take(limit)
+            .map(|item| {
+                if kind == "dns" {
+                    return dns(item);
+                }
+                let mut row = connection(item);
+                if kind == "live" {
+                    for key in ["id", "uploadSpeed", "downloadSpeed"] {
+                        row[key] = item[key].clone();
+                    }
+                }
+                row
+            })
+            .collect(),
+    ))
+}
 
 fn text(v: &Value) -> &str {
     v.as_str().unwrap_or_default()
@@ -103,7 +144,29 @@ pub(crate) fn summary(request: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+
+    #[test]
+    fn public_activity_does_not_forward_private_metadata() {
+        let item = json!({"metadata":{"destinationIP":"10.0.0.1","processPath":"secret"},
+            "chains":["route","secret"],"id":"a","upstream":"secret","domain":"example.org"});
+        for view in ["live", "requests", "dns"] {
+            let page = page(&json!({"view":view,"rows":vec![item.clone();201]})).unwrap();
+            assert!(!page.to_string().contains("secret"));
+            assert_eq!(
+                page.as_array().unwrap().len(),
+                if view == "live" { 200 } else { 100 }
+            );
+            assert_eq!(
+                page[0]["host"],
+                if view == "dns" {
+                    "example.org"
+                } else {
+                    "10.0.0.1"
+                }
+            );
+            assert_eq!(page[0].get("id").is_some(), view == "live");
+        }
+    }
 
     #[test]
     fn levels_are_alternatives_but_connection_and_dns_chips_are_cumulative() {
