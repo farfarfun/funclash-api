@@ -231,7 +231,7 @@ pub fn advance(request: &Value) -> Option<Value> {
                 .zip(state.failures)
                 .map(|(name, status)| json!({"source":name,"status":status}))
                 .collect();
-            return Some(json!({"failures":failures}));
+            return Some(json!({"failures":failures,"retryAfterSeconds":300}));
         }
     }
     Some(json!({"state":state}))
