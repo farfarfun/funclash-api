@@ -23,8 +23,8 @@ extension type _Instance._(JSObject _) implements JSObject {
 extension type _Api._(JSObject _) implements JSObject {
   external _Memory get memory;
   external int input(int length);
-  @JS('group_order')
-  external int groupOrder();
+  @JS('process_request')
+  external int processRequest();
   external int output();
 }
 
@@ -59,7 +59,7 @@ Future<void> _run(JSArray<JSAny?> request) async {
     final start = api.input(bytes.length);
     if (start == 0) throw StateError('Request too large');
     Uint8List.view(api.memory.buffer.toDart, start, bytes.length).setAll(0, bytes);
-    final size = api.groupOrder();
+    final size = api.processRequest();
     if (size != 0) {
       final output = Uint8List.view(api.memory.buffer.toDart, api.output(), size);
       result = utf8.decode(output).toJS;

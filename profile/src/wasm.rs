@@ -18,11 +18,11 @@ pub extern "C" fn input(length: usize) -> *mut u8 {
 }
 
 #[no_mangle]
-pub extern "C" fn group_order() -> usize {
+pub extern "C" fn process_request() -> usize {
     BUFFER.with_borrow_mut(|buffer| {
         let result = std::str::from_utf8(buffer)
             .ok()
-            .and_then(crate::profile::group_order);
+            .and_then(crate::process_request);
         *buffer = result.unwrap_or_default().into_bytes();
         buffer.len()
     })

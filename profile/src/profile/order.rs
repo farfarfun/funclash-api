@@ -121,9 +121,8 @@ fn plan(request: &Value) -> Option<Vec<(&str, Vec<&str>)>> {
     Some(groups)
 }
 
-pub fn group_order(request: &str) -> Option<String> {
-    let request = serde_json::from_str(request).ok()?;
-    serde_json::to_string(&plan(&request)?).ok()
+pub(crate) fn group_order(request: &Value) -> Option<String> {
+    serde_json::to_string(&plan(request)?).ok()
 }
 
 #[cfg(test)]
@@ -165,7 +164,7 @@ mod tests {
         );
         data["selected"]["Nested"] = json!("invalid");
         assert_eq!(plan(&data).unwrap()[0].1[0], "a");
-        assert!(group_order("null").is_none());
+        assert!(group_order(&Value::Null).is_none());
     }
 
     #[test]

@@ -2,6 +2,7 @@ use md5::{Digest, Md5};
 
 pub mod panel;
 pub mod profile;
+mod quality;
 mod runtime;
 pub use runtime::merge_dns;
 #[cfg(feature = "script")]
@@ -9,6 +10,15 @@ pub mod script;
 mod yaml;
 #[cfg(target_arch = "wasm32")]
 mod wasm;
+
+pub fn process_request(request: &str) -> Option<String> {
+    let request: serde_json::Value = serde_json::from_str(request).ok()?;
+    match request["op"].as_str()? {
+        "groups" => profile::group_order(&request),
+        "quality" => Some(quality::advance(&request)?.to_string()),
+        _ => None,
+    }
+}
 
 pub fn digest(yaml: &[u8]) -> String {
     format!("{:x}", Md5::digest(yaml))
