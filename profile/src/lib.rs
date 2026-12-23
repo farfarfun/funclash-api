@@ -1,6 +1,7 @@
 use md5::{Digest, Md5};
 
 mod activity;
+mod cidr;
 pub mod indexing;
 pub mod lifecycle;
 pub mod panel;
@@ -26,6 +27,8 @@ pub fn process_request(request: &str) -> Option<String> {
         "label" => Some(indexing::label(&request)?.to_string()),
         "links" => Some(profile::links::edit(&request)?.to_string()),
         "panel" => Some(panel::plan(&request)?.to_string()),
+        "cidr" => Some(cidr::subtract(&request).to_string()),
+        "quota" => Some(quota(request["header"].as_str()?).to_string()),
         "lifecycle" => Some(lifecycle::plan(&request)?.to_string()),
         "editor" => Some(profile::editor::edit(&request).to_string()),
         "graph" => Some(profile::graph::check(&request)?.to_string()),
@@ -41,6 +44,28 @@ pub fn process_request(request: &str) -> Option<String> {
         "quality" => Some(quality::advance(&request)?.to_string()),
         _ => None,
     }
+}
+
+pub fn quota(header: &str) -> serde_json::Value {
+    use serde_json::{json, Map, Value};
+    let mut values = Map::new();
+    for field in header.split(';') {
+        let Some((key, raw)) = field.split_once('=') else {
+            continue;
+        };
+        let key = key.trim().to_ascii_lowercase();
+        let limit = match key.as_str() {
+            "upload" | "download" | "total" => 9_007_199_254_740_991.0,
+            "expire" => 8_640_000_000_000.0,
+            _ => continue,
+        };
+        if let Ok(value) = raw.trim().parse::<f64>() {
+            if (0.0..=limit).contains(&value) {
+                values.insert(key, json!(value as u64));
+            }
+        }
+    }
+    Value::Object(values)
 }
 
 pub fn digest(yaml: &[u8]) -> String {
