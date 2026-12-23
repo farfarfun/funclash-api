@@ -269,3 +269,25 @@ mod tests {
         assert!(convert_subscription(Vec::new()).is_none());
     }
 }
+
+pub fn quota(header: &str) -> serde_json::Value {
+    use serde_json::{json, Map, Value};
+    let mut values = Map::new();
+    for field in header.split(';') {
+        let Some((key, raw)) = field.split_once('=') else {
+            continue;
+        };
+        let key = key.trim().to_ascii_lowercase();
+        let limit = match key.as_str() {
+            "upload" | "download" | "total" => 9_007_199_254_740_991.0,
+            "expire" => 8_640_000_000_000.0,
+            _ => continue,
+        };
+        if let Ok(value) = raw.trim().parse::<f64>() {
+            if (0.0..=limit).contains(&value) {
+                values.insert(key, json!(value as u64));
+            }
+        }
+    }
+    Value::Object(values)
+}

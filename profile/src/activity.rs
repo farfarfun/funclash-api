@@ -109,7 +109,7 @@ pub(crate) fn filter(request: &Value) -> Option<String> {
 
 pub(crate) fn summary(request: &Value) -> Option<String> {
     let entries = serde_json::from_value(request["rows"].clone()).ok()?;
-    let mut summary = crate::LogSummary::default();
+    let mut summary = LogSummary::default();
     summary.append(entries);
     Some(summary.csv())
 }
@@ -122,10 +122,10 @@ mod tests {
     fn public_activity_does_not_forward_private_metadata() {
         let item = json!({"metadata":{"destinationIP":"10.0.0.1","processPath":"secret"},
             "chains":["route","secret"],"id":"a","upstream":"secret","domain":"example.org"});
-        let row=connection(&item);
-        assert_eq!(row["host"],"10.0.0.1");
+        let row = connection(&item);
+        assert_eq!(row["host"], "10.0.0.1");
         assert!(row.get("id").is_none());
-        assert_eq!(dns(&item)["host"],"example.org");
+        assert_eq!(dns(&item)["host"], "example.org");
         assert!(!json!([row, dns(&item)]).to_string().contains("secret"));
     }
 
@@ -164,5 +164,67 @@ mod tests {
             "minute,level,count\n-,error,1"
         );
         assert!(summary(&json!({"rows":[["-","error","secret"]]})).is_none());
+    }
+}
+
+#[derive(Default)]
+pub struct LogSummary {
+    positions: std::collections::HashMap<(String, String), usize>,
+    counts: Vec<u64>,
+}
+
+impl LogSummary {
+    pub fn append(&mut self, entries: Vec<(String, String)>) {
+        for (minute, level) in entries {
+            if !matches!(
+                level.as_str(),
+                "debug" | "info" | "warning" | "error" | "silent"
+            ) {
+                continue;
+            }
+            let minute = if minute.len() == 16
+                && minute.bytes().enumerate().all(|(i, byte)| match i {
+                    4 | 7 => byte == b'-',
+                    10 => byte == b'T',
+                    13 => byte == b':',
+                    _ => byte.is_ascii_digit(),
+                }) {
+                minute
+            } else {
+                "-".into()
+            };
+            let index = self.positions.entry((minute, level)).or_insert_with(|| {
+                self.counts.push(0);
+                self.counts.len() - 1
+            });
+            self.counts[*index] += 1;
+        }
+    }
+
+    pub fn csv(&self) -> String {
+        let mut rows = vec![String::new(); self.counts.len() + 1];
+        rows[0] = "minute,level,count".into();
+        for ((minute, level), &index) in &self.positions {
+            rows[index + 1] = format!("{minute},{level},{}", self.counts[index]);
+        }
+        rows.join("\n")
+    }
+}
+
+#[cfg(test)]
+mod log_tests {
+    use super::*;
+
+    #[test]
+    fn summary_preserves_order_across_batches_and_excludes_untrusted_text() {
+        let mut summary = LogSummary::default();
+        let row = ("2026-12-22T11:00".to_string(), "info".to_string());
+        summary.append(vec![row.clone(), ("secret".into(), "error".into())]);
+        summary.append(vec![("private".into(), "token".into()), row]);
+        assert_eq!(
+            summary.csv(),
+            "minute,level,count\n2026-12-22T11:00,info,2\n-,error,1"
+        );
+        assert_eq!(LogSummary::default().csv(), "minute,level,count");
     }
 }

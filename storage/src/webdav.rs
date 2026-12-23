@@ -192,8 +192,30 @@ fn private_settings_and_additive_restore() {
         json!({"op":"webDavPlan","method":"panel.restoreSubscriptions","file":backup["file"]});
     assert_eq!(execute(&db, &plan).unwrap()["profiles"], json!([]));
     db.execute("DELETE FROM profiles", []).unwrap();
-    assert_eq!(execute(&db, &plan).unwrap()["profiles"][0]["label"], "one");
+    let restored = execute(&db, &plan).unwrap();
+    let rows = &restored["profiles"];
+    assert_eq!(rows[0]["label"], "one");
     drop(db);
+    let import = |profiles: Value| -> Value {
+        let args = json!({"op":"import","fromWebDav":true,"rows":profiles});
+        serde_json::from_str(&store.request(&args.to_string()).unwrap()).unwrap()
+    };
+    let first = import(rows.clone());
+    assert_eq!(first["result"]["active"], rows[0]["id"]);
+    assert_eq!(first["changes"], json!(["Profiles", "CurrentProfile"]));
+    let mut other = rows.clone();
+    other[0]["id"] = json!(99);
+    other[0]["label"] = json!("another");
+    other[0]["url"] = json!("https://example.org/other");
+    assert_eq!(import(other)["changes"], json!(["Profiles"]));
+    drop(store);
+    let store = crate::Store::open(home.join("database.sqlite").to_str().unwrap()).unwrap();
+    assert_eq!(
+        subscriptions::active(&store.0.lock().unwrap())
+            .unwrap()
+            .flatten(),
+        rows[0]["id"].as_i64()
+    );
     drop(store);
     fs::remove_dir_all(home).unwrap();
 }

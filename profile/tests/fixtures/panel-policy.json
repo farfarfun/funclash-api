@@ -1,0 +1,6 @@
+{
+  "dns": {"ipv6": true, "nameserver": ["9.9.9.9"]},
+  "invalidDns": {"listen": "0.0.0.0:53"},
+  "rules": ["DOMAIN,work.example,DIRECT"],
+  "invalidRules": ["NOT-A-RULE,x,DIRECT"]
+}

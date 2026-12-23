@@ -522,3 +522,28 @@ mod tests {
         );
     }
 }
+
+pub fn prepare_profile(request: &str) -> Result<(PreparedProfile, String), String> {
+    let config = prepare(request).map_err(String::from)?;
+    let yaml = crate::yaml::encode(&config);
+    let digest = digest(&yaml);
+    Ok((PreparedProfile { yaml }, digest))
+}
+
+pub struct PreparedProfile {
+    yaml: Vec<u8>,
+}
+
+impl PreparedProfile {
+    pub fn preview(&self) -> Result<String, String> {
+        String::from_utf8(self.yaml.clone()).map_err(|e| e.to_string())
+    }
+
+    pub fn write_to(&self, path: String) -> Result<(), String> {
+        use std::io::Write;
+        let mut file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+        file.write_all(&self.yaml)
+            .and_then(|_| file.sync_all())
+            .map_err(|e| e.to_string())
+    }
+}

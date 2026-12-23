@@ -229,6 +229,41 @@ pub fn migrate(db: &mut Connection) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn upgrade_319_keeps_subscription_data_and_selected_node_across_reopen() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        db.execute_batch(r#"PRAGMA user_version=21;
+            INSERT INTO profiles(id,type,label,url,extend_type,auto_update_duration_millis,auto_update,selected_map,unfold_set)
+            VALUES(369053277628665857,'url','old','https://example.org/sub','standard',86400000,1,'{"G":"hk"}','[]');
+            INSERT INTO rules(id,profile_id,rule_action,content,rule_target) VALUES(5,369053277628665857,'DOMAIN','example.org','G');"#).unwrap();
+        let id = 369053277628665857i64;
+        for _ in 0..2 {
+            migrate(&mut db).unwrap();
+            let request = serde_json::json!({"op":"resumeSubscriptions","active":id});
+            assert_eq!(
+                crate::subscriptions::transition(&db, &request).unwrap()["active"],
+                id
+            );
+            let row = crate::rows::query(&db, "profiles", "id", &id.into())
+                .unwrap()
+                .pop()
+                .unwrap();
+            assert_eq!(row["selectedMap"]["G"], "hk");
+            assert_eq!(row["url"], "https://example.org/sub");
+            assert_eq!(
+                db.query_row(
+                    "SELECT rule_target FROM rules WHERE profile_id=?",
+                    [id],
+                    |r| r.get::<_, String>(0)
+                )
+                .unwrap(),
+                "G"
+            );
+            assert_eq!(crate::subscriptions::active(&db).unwrap(), Some(Some(id)));
+        }
+    }
+
+    #[test]
     fn refuses_newer_or_damaged_shapes_without_committing_ddl() {
         let mut db = Connection::open_in_memory().unwrap();
         migrate(&mut db).unwrap();

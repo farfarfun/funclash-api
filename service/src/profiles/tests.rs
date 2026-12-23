@@ -214,14 +214,27 @@ async fn picks_survive_restart_and_invalid_refresh() -> Result<()> {
             &json!({"profileId":id,"group":"Work","proxy":"Paris"}),
         )
         .await?;
-    let edit = json!({"profileId":id, "revision":0, "rules":["DOMAIN,work.example,MATCH"]});
+    let fixture:Value=serde_json::from_str(include_str!("../../../profile/tests/fixtures/panel-policy.json"))?;
+    let mut changed=service.updates.subscribe();
+    let edit = json!({"profileId":id, "revision":0, "rules":fixture["rules"]});
+    let bad = json!({"profileId":id,"revision":0,"rules":fixture["invalidRules"]});
+    assert!(service.call("panel.setAddedRules",&bad).await.is_err());
+    assert!(!changed.has_changed()?);
     service.call("panel.setAddedRules", &edit).await?;
     assert!(service.call("panel.setAddedRules", &edit).await.is_err());
     let invalid = json!({"profileId":id, "revision":1, "rules":["DOMAIN,work.example,Missing"]});
     assert!(service.call("panel.setAddedRules", &invalid).await.is_err());
-    let dns = json!({"profileId":id, "revision":0, "dns":{"ipv6":true,"nameserver":["9.9.9.9"]}});
+    assert!(changed.has_changed()?);
+    changed.borrow_and_update();
+    let bad = json!({"profileId":id,"revision":0,"dns":fixture["invalidDns"]});
+    assert!(service.call("panel.setDnsOverrides",&bad).await.is_err());
+    assert!(!changed.has_changed()?);
+    let dns = json!({"profileId":id, "revision":0, "dns":fixture["dns"]});
     service.call("panel.setDnsOverrides", &dns).await?;
+    assert!(changed.has_changed()?);
+    changed.borrow_and_update();
     assert!(service.call("panel.setDnsOverrides", &dns).await.is_err());
+    assert!(!changed.has_changed()?);
     service.call("panel.updateSubscription", &id).await?;
     let before = fs::read(root.path().join("profiles.enc"))?;
     assert!(service.call("panel.updateSubscription", &id).await.is_err());
@@ -261,7 +274,7 @@ async fn picks_survive_restart_and_invalid_refresh() -> Result<()> {
     );
     assert_eq!(
         restored.call("panel.getAddedRules", &id).await?,
-        json!({"revision":1, "rules":["DOMAIN,work.example,MATCH"]})
+        json!({"revision":1, "rules":fixture["rules"]})
     );
     assert_eq!(
         restored.call("getProxies", &Value::Null).await?["proxies"]["Work"]["now"],

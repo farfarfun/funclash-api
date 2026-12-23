@@ -146,7 +146,19 @@ pub fn write(db: &Connection, command: &crate::contract::Command, args: &Value) 
         "replace" => rows::replace(db, table, items()?, args["owner"].as_i64())?,
         "remove" => rows::remove(db, table, &args["ids"])?,
         "restore" => rows::restore(db, args)?,
-        "import" => rows::put(db, "profiles", items()?, false, None, true)?,
+        "import" => {
+            let first = args["fromWebDav"] == true
+                && !db.query_row("SELECT EXISTS(SELECT 1 FROM profiles)", [], |r| {
+                    r.get::<_, bool>(0)
+                })?;
+            rows::put(db, "profiles", items()?, false, None, true)?;
+            if first {
+                return crate::subscriptions::transition(
+                    db,
+                    &json!({"op":"activateSubscription","id":args["rows"][0]["id"]}),
+                );
+            }
+        }
         "order" => {
             db.execute(
                 "UPDATE rules SET \"order\"=? WHERE id=?",

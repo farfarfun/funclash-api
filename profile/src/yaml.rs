@@ -187,3 +187,14 @@ mod tests {
         assert_eq!(serde_saphyr::from_str::<Value>(&text).unwrap(), data);
     }
 }
+
+pub fn read_mapping(text: &str) -> Result<serde_json::Value, &'static str> {
+    let mut options = serde_saphyr::Options::default();
+    options.with_snippet = false;
+    let value: serde_json::Value =
+        serde_saphyr::from_str_with_options(text, options).map_err(|_| "invalid YAML")?;
+    if !value.is_object() {
+        return Err("expected a YAML mapping");
+    }
+    Ok(value)
+}

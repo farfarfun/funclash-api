@@ -119,6 +119,7 @@ impl Command {
     pub fn response(&self, result: Value) -> Value {
         let changes = match (self.topic, self.action) {
             ("*", _) | (_, "saveSubscription") => vec!["*"],
+            (_, "import") if result.get("active").is_some() => vec!["Profiles", "CurrentProfile"],
             _ if result.get("profiles").is_some_and(|v| !v.is_null()) => vec!["*"],
             ("Profiles", "remove" | "replace") => vec![
                 "Profiles",

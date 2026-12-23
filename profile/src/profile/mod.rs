@@ -1,22 +1,22 @@
-pub(crate) mod editor;
 use std::collections::{HashMap, HashSet};
 
+pub(crate) mod editor;
 pub(crate) mod graph;
-pub use graph::acyclic;
 mod import;
 pub(crate) mod links;
-pub use import::plan_import;
-pub use import::resolve;
 mod order;
-pub use order::{group_hidden, MAX_CONCURRENT};
-pub(crate) use order::{group_order, selection};
 mod proxy;
 mod relaxed;
 mod rules;
 mod subscription;
+
+pub use graph::acyclic;
+pub use import::{plan_import, resolve};
+pub use order::{group_hidden, MAX_CONCURRENT};
+pub(crate) use order::{group_order, selection};
 pub use rules::{checked_rule, prepend_rules, stored_rule};
 pub(crate) use rules::{edit, render};
-pub use subscription::{convert_share_links, convert_subscription};
+pub use subscription::{convert_share_links, convert_subscription, quota};
 
 pub fn allocate_names(names: Vec<String>, reserved: Vec<String>) -> Vec<String> {
     names.into_iter().map(name_allocator(reserved)).collect()

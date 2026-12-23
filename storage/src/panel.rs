@@ -116,11 +116,15 @@ mod tests {
         let read = |method: &str, id: &str| {
             call(json!({"op":"readSubscriptionPolicy","method":method,"data":id}))
         };
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../profile/tests/fixtures/panel-policy.json"
+        ))
+        .unwrap();
         let dns = read("panel.getDnsOverrides", "1");
-        let mut change = json!({"op":"editSubscriptionPolicy","method":"panel.setDnsOverrides","data":{"profileId":"1","revision":dns["revision"],"dns":{"listen":"0.0.0.0:53"}}});
+        let mut change = json!({"op":"editSubscriptionPolicy","method":"panel.setDnsOverrides","data":{"profileId":"1","revision":dns["revision"],"dns":fixture["invalidDns"]}});
         assert!(store.request(&change.to_string()).is_err());
-        change["data"]["dns"] = json!({"ipv6":false,"nameserver":["1.1.1.1"]});
-        call(change.clone());
+        change["data"]["dns"] = fixture["dns"].clone();
+        assert_eq!(call(change.clone())["changes"], json!(["*"]));
         assert!(store.request(&change.to_string()).is_err());
         assert_eq!(
             read("panel.getDnsOverrides", "1")["dns"],
@@ -129,10 +133,10 @@ mod tests {
         assert_eq!(read("panel.getDnsOverrides", "2")["dns"], json!({}));
         let rules = read("panel.getAddedRules", "1");
         assert_eq!(rules["rules"], json!([]));
-        let mut edit = json!({"op":"editSubscriptionPolicy","method":"panel.setAddedRules","data":{"profileId":"1","revision":rules["revision"],"rules":["NOT-A-RULE,x,DIRECT"]}});
+        let mut edit = json!({"op":"editSubscriptionPolicy","method":"panel.setAddedRules","data":{"profileId":"1","revision":rules["revision"],"rules":fixture["invalidRules"]}});
         assert!(store.request(&edit.to_string()).is_err());
-        edit["data"]["rules"] = json!(["DOMAIN,example.org,DIRECT"]);
-        call(edit.clone());
+        edit["data"]["rules"] = fixture["rules"].clone();
+        assert_eq!(call(edit.clone())["changes"], json!(["*"]));
         assert!(store.request(&edit.to_string()).is_err());
         assert_eq!(
             read("panel.getAddedRules", "1")["rules"],
