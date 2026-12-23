@@ -4,6 +4,7 @@ mod activity;
 pub mod panel;
 pub mod profile;
 mod quality;
+mod resources;
 pub mod route;
 mod runtime;
 mod system_dns;
@@ -19,6 +20,7 @@ pub fn process_request(request: &str) -> Option<String> {
     let request: serde_json::Value = serde_json::from_str(request).ok()?;
     match request["op"].as_str()? {
         "references" => Some(profile::resolve(&request)?.to_string()),
+        "resource" => Some(resources::plan(&request)?.to_string()),
         "update" => updates::plan(&request),
         "activity" => activity::filter(&request),
         "logSummary" => activity::summary(&request),
