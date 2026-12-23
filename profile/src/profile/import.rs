@@ -57,19 +57,17 @@ fn identity(item: &Value) -> Option<Value> {
         return None;
     }
     let kind = text(&item["type"]);
-    let keys: &[&str] = match kind.as_str() {
-        "ss" | "ssr" | "trojan" | "anytls" | "hysteria2" => &["password"],
-        "vmess" | "vless" => &["uuid"],
-        "tuic" => &["uuid", "password"],
-        "mieru" | "socks5" | "http" | "ssh" | "shadowquic" | "trusttunnel" | "gost-relay"
-        | "openvpn" => &["username", "password"],
-        _ => return None,
-    };
+    let keys = super::proxy::fields(&kind)
+        .iter()
+        .copied()
+        .filter(|k| matches!(*k, "username" | "password" | "uuid"));
+    if keys.clone().next().is_none() {
+        return None;
+    }
     let fields = item.as_object()?;
     let port = text(&item["port"]).trim().parse::<i64>().ok();
     let credentials: Vec<_> = keys
-        .iter()
-        .map(|&key| {
+        .map(|key| {
             fields
                 .get(key)
                 .or_else(|| {

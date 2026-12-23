@@ -9,6 +9,7 @@ pub use import::resolve;
 mod order;
 pub use order::{group_hidden, MAX_CONCURRENT};
 pub(crate) use order::{group_order, selection};
+mod proxy;
 mod relaxed;
 mod rules;
 mod subscription;

@@ -193,6 +193,8 @@ pub(crate) fn edit(input: &Value) -> Value {
     let result = match input["action"].as_str() {
         Some("group") => group(input),
         Some("relax") => super::relaxed::relax(input),
+        Some("proxyTypes") => Ok(json!(super::proxy::TYPES)),
+        Some("proxy") => super::proxy::edit(input).ok_or("invalid proxy field"),
         Some("yaml") => Ok(yaml(&input["value"])),
         Some("overrides") => overrides(input),
         _ => Err("unknown editor operation"),
