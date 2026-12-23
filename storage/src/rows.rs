@@ -86,7 +86,8 @@ pub(crate) fn query(db: &Connection, table: &str, filter: &str, arg: &Value) -> 
     let fields = fields(table)?.split(' ').collect::<Vec<_>>();
     let keys = fields.iter().map(|f| key(f)).collect::<Vec<_>>();
     let suffix = match (table, filter) {
-        ("profiles" | "scripts", "id") => "WHERE id=?",
+        ("profiles" | "scripts" | "custom_proxies" | "proxy_groups", "id") => "WHERE id=?",
+        ("clash_providers", "id") => "WHERE id=? AND kind='rule'",
         ("profiles", "custom") => "WHERE type='custom'",
         ("rules", "added") => {
             r#"WHERE (profile_id IS NULL OR profile_id=?1) AND id NOT IN (SELECT rule_id FROM disabled_rules WHERE profile_id=?1) ORDER BY profile_id IS NULL,"order" NULLS LAST,id"#

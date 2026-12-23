@@ -50,6 +50,38 @@ fn provider(group: &mut Value, old: &str, new: &str) {
     }
 }
 
+pub fn follow_edit(db: &Connection, table: &str, rows: &[Value]) -> Result<Value> {
+    let [item] = rows else {
+        return Err(Error::InvalidQuery);
+    };
+    let id = item["id"].as_i64().ok_or(Error::InvalidQuery)?;
+    let Some(previous) = query(db, table, "id", &json!(id))?.pop() else {
+        return Ok(Value::Null);
+    };
+    let (kind, path) = match table {
+        "clash_providers" => ("sets", "/label"),
+        "custom_proxies" => ("proxies", "/definition/name"),
+        "proxy_groups" if item["profileId"] == previous["profileId"] => ("groups", "/name"),
+        _ => return Err(Error::InvalidQuery),
+    };
+    let old = previous
+        .pointer(path)
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let new = item
+        .pointer(path)
+        .and_then(Value::as_str)
+        .ok_or(Error::InvalidQuery)?;
+    if old.is_empty() || old == new {
+        return Ok(Value::Null);
+    }
+    let mut args = json!({"kind":kind,"old":old,"new":new});
+    if kind == "groups" {
+        args["ids"] = json!([previous["profileId"]]);
+    }
+    rename(db, &args)
+}
+
 pub fn rename(db: &Connection, args: &Value) -> Result<Value> {
     let old = args["old"].as_str().ok_or(Error::InvalidQuery)?;
     let new = args["new"].as_str().ok_or(Error::InvalidQuery)?;

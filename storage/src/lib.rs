@@ -91,6 +91,36 @@ mod tests {
     }
 
     #[test]
+    fn provider_edits_follow_the_committed_label_and_roll_back_together() {
+        let store = Store::open(":memory:").unwrap();
+        let profile = json!({"id":1,"type":"custom","label":"custom","url":"","extendType":"standard","autoUpdateDurationMillis":0,"autoUpdate":false,"selectedMap":{},"unfoldSet":[]});
+        call(
+            &store,
+            json!({"write":{"op":"save","table":"profiles","rows":[profile]}}),
+        );
+        let rule = json!({"id":2,"profileId":1,"ruleAction":"RULE_SET","ruleProvider":"ads","ruleTarget":"REJECT","noResolve":false,"src":false});
+        call(
+            &store,
+            json!({"write":{"op":"save","table":"rules","rows":[rule]}}),
+        );
+        let edit = |name: &str, url: Value| {
+            json!({"write":{"op":"save","table":"clash_providers",
+            "followReferences":true,"rows":[{"id":3,"label":name,"url":url}]}})
+        };
+        let current =
+            || call(&store, json!({"op":"query","table":"rules"}))[0]["ruleProvider"].clone();
+        call(&store, edit("ads", json!("")));
+        call(&store, edit("block", json!("")));
+        assert_eq!(current(), "block");
+        assert!(store
+            .request(&edit("bad", Value::Null).to_string())
+            .is_err());
+        assert_eq!(current(), "block");
+        call(&store, edit("new", json!("")));
+        assert_eq!(current(), "new");
+    }
+
+    #[test]
     fn renamed_nodes_update_only_explicit_members_and_related_picks() {
         let store = Store::open(":memory:").unwrap();
         let profile = json!({"id":1,"type":"custom","label":"mine","url":"","extendType":"standard","autoUpdateDurationMillis":3600000,"autoUpdate":false,"selectedMap":{"one":"a","two":"a"},"unfoldSet":[]});
@@ -105,7 +135,11 @@ mod tests {
         );
         call(
             &store,
-            json!({"write":{"op":"save","table":"custom_proxies","rename":{"kind":"proxies","old":"a","new":"b"},"rows":[{"id":3,"definition":{"name":"b"}}]}}),
+            json!({"write":{"op":"save","table":"custom_proxies","rows":[{"id":3,"definition":{"name":"a"}}]}}),
+        );
+        call(
+            &store,
+            json!({"write":{"op":"save","table":"custom_proxies","followReferences":true,"rows":[{"id":3,"definition":{"name":"b"}}]}}),
         );
         let groups = call(&store, json!({"op":"query","table":"proxy_groups"}));
         assert_eq!(groups[0]["default-selected"], "b");

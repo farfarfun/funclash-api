@@ -101,7 +101,9 @@ pub fn write(db: &Connection, args: &Value) -> Result<Value> {
     let mut changes = Value::Null;
     match text(args, "op")? {
         "save" => {
-            if !args["rename"].is_null() {
+            if args["followReferences"] == true {
+                changes = references::follow_edit(db, table, items()?)?
+            } else if !args["rename"].is_null() {
                 changes = references::rename(db, &args["rename"])?
             }
             if let Some(icon) = args["icon"].as_str() {
