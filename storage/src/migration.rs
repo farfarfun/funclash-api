@@ -137,14 +137,14 @@ fn legacy_groups(db: &Connection) -> Result<()> {
             options.insert(key, value);
         }
         save.execute(params![
-            row.get_ref("id")?,
-            row.get_ref("profile_id")?,
-            row.get_ref("name")?,
-            row.get_ref("type")?,
-            row.get_ref("proxies")?,
-            row.get_ref("use")?,
+            row.get::<_, i64>("id")?,
+            row.get::<_, i64>("profile_id")?,
+            row.get::<_, Option<String>>("name")?,
+            row.get::<_, Option<String>>("type")?,
+            row.get::<_, Option<String>>("proxies")?,
+            row.get::<_, Option<String>>("use")?,
             Value::Object(options).to_string(),
-            row.get_ref("order")?
+            row.get::<_, Option<String>>("order")?
         ])?;
     }
     Ok(())
