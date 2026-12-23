@@ -5,7 +5,7 @@ use rusqlite::{
 };
 use serde_json::{json, Map, Value};
 
-use crate::migration::order;
+use funclash_profile::indexing::order;
 
 pub(crate) const TABLES: &[&str] = &[
     "profiles",

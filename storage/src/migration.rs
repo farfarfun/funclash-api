@@ -1,3 +1,4 @@
+use funclash_profile::indexing::order;
 use rusqlite::{params, Connection, Result, TransactionBehavior};
 use serde_json::{Map, Value};
 use std::collections::HashSet;
@@ -21,25 +22,6 @@ fn add(db: &Connection, table: &str, fields: &[(&str, &str)]) -> Result<()> {
         }
     }
     Ok(())
-}
-
-pub(crate) fn order(mut index: usize) -> String {
-    let digits = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-    let mut size = 1;
-    let mut limit = digits.len();
-    while index >= limit {
-        index -= limit;
-        size += 1;
-        limit = limit.saturating_mul(digits.len());
-    }
-    let mut key = vec![b'a' + size as u8 - 1];
-    let mut suffix = vec![b'0'; size];
-    for ch in suffix.iter_mut().rev() {
-        *ch = digits[index % digits.len()];
-        index /= digits.len();
-    }
-    key.extend(suffix);
-    String::from_utf8(key).unwrap()
 }
 
 fn legacy_rules(db: &Connection) -> Result<()> {
