@@ -170,8 +170,68 @@ fn vpn(input: &Value) -> Option<Value> {
     Some(options)
 }
 
+fn boot(input: &Value) -> Option<Value> {
+    let record = &input["record"];
+    if record["stage"] != "starting" {
+        return Some(json!({"recovery":"none","count":0}));
+    }
+    let started = record["startedAt"].as_i64()?;
+    let handled = record["handledExitAt"].as_i64()?;
+    let matched = input["timestamp"]
+        .as_i64()
+        .is_some_and(|t| t >= started && t > handled);
+    if matched && input["external"] == true {
+        return Some(json!({"recovery":"none","count":0,"matched":true}));
+    }
+    let count = record["failureCount"].as_i64()?.saturating_add(1);
+    let profile = &record["profileId"];
+    Some(json!({
+        "recovery": if count >= 2 && !profile.is_null() {"clearProfile"} else {"skipAutoSetup"},
+        "count":count,"profile":profile,"matched":matched,
+        "confirmed":(matched && input["crash"]==true) || input["reported"]==true,
+    }))
+}
+
+fn port_error(port: i64, others: &[Value]) -> Value {
+    if !(1024..=49151).contains(&port) {
+        json!("range")
+    } else if others.iter().any(|other| *other == port) {
+        json!("conflict")
+    } else {
+        Value::Null
+    }
+}
+
+fn switch_port(input: &Value) -> Option<Value> {
+    let port = input["port"].as_i64()?;
+    let ports = input["ports"].as_array()?;
+    if !port_error(port, &[]).is_null() || !port_error(port + 1, ports).is_null() {
+        return Some(Value::Null);
+    }
+    let mut matches = ports
+        .iter()
+        .enumerate()
+        .filter_map(|(index, p)| (*p == port).then_some(index));
+    let index = matches.next();
+    Some(if matches.next().is_none() {
+        json!(index)
+    } else {
+        Value::Null
+    })
+}
+
 pub(crate) fn plan(input: &Value) -> Option<Value> {
     Some(match input["action"].as_str()? {
+        "boot" => return boot(input),
+        "port" => {
+            let port = input["port"].as_i64()?;
+            if port == 0 && input["disabled"] == true {
+                Value::Null
+            } else {
+                port_error(port, input["others"].as_array()?)
+            }
+        }
+        "switchPort" => return switch_port(input),
         "initial" => (input["running"] == true || input["auto"] == true).into(),
         "authorize" => {
             (input["tun"] == true && input["safe"] != true && input["state"] == "none").into()
@@ -218,6 +278,36 @@ pub(crate) fn plan(input: &Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exit_evidence_cannot_create_a_failed_boot_or_override_a_user_stop() {
+        let mut input = json!({"action":"boot","record":{"stage":"running","profileId":3,"startedAt":1,
+            "handledExitAt":4,"failureCount":1},"reported":true,"timestamp":5,"external":true});
+        assert_eq!(plan(&input).unwrap()["recovery"], "none");
+        input["record"]["stage"] = "starting".into();
+        assert_eq!(plan(&input).unwrap()["count"], 0);
+        input["timestamp"] = 4.into();
+        assert_eq!(plan(&input).unwrap()["recovery"], "clearProfile");
+    }
+
+    #[test]
+    fn switching_listener_requires_one_match_and_a_free_successor() {
+        for (ports, index) in [
+            (json!([8000, 7890]), json!(1)),
+            (json!([7890, 7891]), Value::Null),
+            (json!([7890, 7890]), Value::Null),
+            (json!([8000]), Value::Null),
+        ] {
+            assert_eq!(
+                switch_port(&json!({"port":7890,"ports":ports})),
+                Some(index)
+            );
+        }
+        assert_eq!(
+            switch_port(&json!({"port":49151,"ports":[49151]})),
+            Some(Value::Null)
+        );
+    }
+
     #[test]
     fn tunnel_options_gate_exclusions_and_protect_authenticated_listeners() {
         let result = plan(&json!({"action":"tun","bypass":true})).unwrap();
