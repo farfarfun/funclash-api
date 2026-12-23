@@ -18,15 +18,11 @@ mod dashboard;
 mod network;
 pub use network::Network;
 mod profiles;
-use funclash_common::{routing, traffic};
+use funclash_common::{routing, rpc::string, traffic};
 mod vault;
 mod webdav;
 
 const MAX_PROFILES: usize = 128;
-
-fn string(value: &Value) -> Result<&str> {
-    value.as_str().context("invalid_arguments")
-}
 
 #[cfg(unix)]
 pub type OpenTunnel = Arc<dyn Fn(&Engine) -> Result<std::os::fd::OwnedFd> + Send + Sync>;
@@ -39,7 +35,7 @@ struct State {
     listener: Option<Running>,
     activity: Option<activity::Activity>,
     logs: Option<dashboard::Logs>,
-    history: traffic::History,
+    history: [traffic::History; 2],
 }
 
 impl State {
@@ -52,6 +48,7 @@ impl State {
             .map(activity::Activity::new);
         if running {
             let next = engine.clone().context("missing active profile")?;
+            next.traffic_by_outbound();
             match self.listener.as_mut() {
                 Some(listener) => listener.reload(next).await?,
                 None => {
@@ -195,8 +192,17 @@ impl Service {
             | "panel.restoreSubscriptions" => return self.webdav(method, args).await,
             "panel.getStartTime" => return Ok(self.updates.borrow()["startedAt"].clone()),
             "panel.delays" => return self.delays(args).await,
-            "getTotalTraffic" if args["history"] == false => {
-                return Ok(self.state.lock().await.history.rows(now() / 3_600_000));
+            "getTraffic" | "getTotalTraffic" | "getTrafficSnapshot" => {
+                let mut state = self.state.lock().await;
+                let State { engine, history, .. } = &mut *state;
+                return traffic::read(history, method, args, now() / 3_600_000, |proxy| {
+                    let engine = engine.as_ref().context("inactive")?;
+                    Ok(if proxy {
+                        engine.traffic_by_outbound()["proxy"].take()
+                    } else {
+                        engine.traffic()
+                    })
+                });
             }
             "panel.activity" => {
                 let mut state = self.state.lock().await;
@@ -456,7 +462,9 @@ impl Service {
             return Err(error.error.into());
         }
         if reload {
-            state.history.reset_counter();
+            for history in &mut state.history {
+                history.reset_counter();
+            }
         }
         state.data = next;
         self.updates.send_replace(state.data.snapshot());
@@ -490,31 +498,30 @@ impl Service {
     pub async fn sample(&self) {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            if self.traffic.receiver_count() == 0 {
-                continue;
-            }
-            let mut state = self.state.lock().await;
-            let (requests, dns) = state
-                .activity
-                .as_mut()
-                .map(activity::Activity::counts)
-                .unwrap_or_default();
-            if state.listener.is_some()
-                && let Some(engine) = &state.engine
-            {
-                let counters = engine.traffic();
-                let live = engine.connection_count();
-                state.history.sample(now() / 3_600_000, [
-                    counters["upTotal"].as_u64().unwrap_or_default(),
-                    counters["downTotal"].as_u64().unwrap_or_default(),
-                ]);
-                let _ = self.traffic.send(json!({
-                    "requests":requests,"dns":dns,"live":live,
-                    "rate":{"up":counters["up"], "down":counters["down"]},
-                    "total":{"up":counters["upTotal"], "down":counters["downTotal"]}
-                }));
-            }
+            self.sample_once().await;
         }
+    }
+
+    async fn sample_once(&self) {
+        let mut state = self.state.lock().await;
+        if state.listener.is_none() {
+            return;
+        }
+        let State { engine, history, activity, .. } = &mut *state;
+        let Some(engine) = engine else { return };
+        let hour = now() / 3_600_000;
+        let counters = engine.traffic();
+        history[1].sample(hour, traffic::counters(&engine.traffic_by_outbound()["proxy"]));
+        if self.traffic.receiver_count() == 0 {
+            history[0].sample(hour, traffic::counters(&counters));
+            return;
+        }
+        let mut snapshot = history[0].snapshot(hour, &counters);
+        let (requests, dns) = activity.as_mut().map(activity::Activity::counts).unwrap_or_default();
+        snapshot["requests"] = json!(requests);
+        snapshot["dns"] = json!(dns);
+        snapshot["live"] = json!(engine.connection_count());
+        let _ = self.traffic.send(snapshot);
     }
 
     pub async fn refresh(&self) {

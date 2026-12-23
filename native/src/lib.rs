@@ -20,7 +20,7 @@ use tokio::{
 mod android;
 mod files;
 mod probes;
-use funclash_common::{routing, traffic};
+use funclash_common::{routing, rpc::{Channel, string}, traffic};
 
 #[derive(Default)]
 struct State {
@@ -56,9 +56,6 @@ pub struct Core {
     sequence: Arc<AtomicU64>,
 }
 
-fn string(v: &Value) -> Result<&str> {
-    v.as_str().context("invalid_arguments")
-}
 fn list(v: &Value) -> Result<&[Value]> {
     v.as_array().map(Vec::as_slice).context("invalid_arguments")
 }
@@ -163,39 +160,10 @@ impl Core {
         let result = std::panic::AssertUnwindSafe(self.invoke(seq, method, &call["arguments"]))
             .catch_unwind()
             .await;
-        let mut response = match result {
-            Ok(Ok(v)) => json!({"result":v}),
-            Ok(Err(e)) => {
-                let message = format!("{e:#}");
-                let code = match message.as_str() {
-                    "invalid_arguments" | "not_implemented" | "rule_set_mixed"
-                    | "rule_set_empty" | "rule_set_invalid" => message.as_str(),
-                    _ => "core_error",
-                };
-                if code == "core_error"
-                    && matches!(
-                        method,
-                        "setupConfig"
-                            | "updateConfig"
-                            | "validateConfig"
-                            | "clearEffect"
-                            | "updateGeoData"
-                            | "updateExternalProvider"
-                            | "sideLoadExternalProvider"
-                    )
-                {
-                    json!({"result":message})
-                } else {
-                    json!({"result":null,"error":{"code":code,"message":message,"details":null}})
-                }
-            }
-            Err(_) => {
-                json!({"result":null,"error":{"code":"internal_error","message":"Core handler failed","details":null}})
-            }
+        let response = match result {
+            Ok(answer) => Channel::Native.reply(&call["id"], method, answer),
+            Err(_) => Channel::Native.internal_error(&call["id"]),
         };
-        if !call["id"].is_null() {
-            response["id"] = call["id"].clone();
-        }
         response.to_string().into_bytes()
     }
 
@@ -570,42 +538,22 @@ impl Core {
                 drop(s);
                 return probes::invoke(&engine, method, a, stamp, &url).await;
             }
-            "getTraffic" | "getTotalTraffic" | "getTrafficSnapshot" | "resetTraffic" => {
+            "resetTraffic" => {
+                let engine = s.engine()?.clone();
+                s.history[0].clear(traffic::counters(&engine.traffic()));
+                s.history[1].clear(traffic::counters(&engine.traffic_by_outbound()["proxy"]));
+            }
+            "getTraffic" | "getTotalTraffic" | "getTrafficSnapshot" => {
                 let engine = s.engine()?.clone();
                 let hour = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)?.as_secs() / 3600;
-                if method == "getTotalTraffic" && let Some(proxy) = a["history"].as_bool() {
-                    return Ok(s.history[usize::from(proxy)].rows(hour));
-                }
-                let total = |t: &Value| {
-                    [
-                        t["upTotal"].as_u64().unwrap_or(0),
-                        t["downTotal"].as_u64().unwrap_or(0),
-                    ]
-                };
-                if method == "resetTraffic" {
-                    s.history[0].clear(total(&engine.traffic()));
-                    s.history[1].clear(total(&engine.traffic_by_outbound()["proxy"]));
-                } else {
-                    let proxy_only = a == true;
-                    let t = if proxy_only {
+                return traffic::read(&mut s.history, method, a, hour, |proxy| {
+                    Ok(if proxy {
                         engine.traffic_by_outbound()["proxy"].take()
                     } else {
                         engine.traffic()
-                    };
-                    if method == "getTraffic" {
-                        return Ok(json!({"up":t["up"],"down":t["down"]}));
-                    }
-                    let counters = total(&t);
-                    let history = &mut s.history[usize::from(proxy_only)];
-                    let [up, down] = history.total(counters);
-                    let total = json!({"up":up,"down":down});
-                    if method == "getTrafficSnapshot" {
-                        history.sample(hour, counters);
-                        return Ok(json!({"rate":{"up":t["up"],"down":t["down"]},"total":total}));
-                    }
-                    return Ok(total);
-                }
+                    })
+                });
             }
             "getConnections" => {
                 let mut snapshot = s.engine()?.connections();

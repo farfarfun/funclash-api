@@ -185,12 +185,17 @@ async fn picks_survive_restart_and_invalid_refresh() -> Result<()> {
         .call("getTotalTraffic", &json!({"history":false}))
         .await?;
     assert_eq!(history, json!([]));
-    assert!(
-        service
-            .call("getTotalTraffic", &json!({"history":true}))
-            .await
-            .is_err()
+    assert_eq!(
+        service.call("getTotalTraffic", &json!({"history":true})).await?,
+        json!([])
     );
+    assert!(service.call("getTotalTraffic", &json!({"history":1})).await.is_err());
+    for proxy in [true, false] {
+        let args = json!(proxy);
+        let sample = service.call("getTrafficSnapshot", &args).await?;
+        assert_eq!(sample["rate"], service.call("getTraffic", &args).await?);
+        assert_eq!(sample["total"], service.call("getTotalTraffic", &args).await?);
+    }
     let groups = service.call("getProxies", &Value::Null).await?;
     assert_eq!(groups["all"], json!(["GLOBAL", "Work", "Auto", "Backup"]));
     service
@@ -613,6 +618,12 @@ async fn vpn_fd_handles_dns_reload_and_stop() -> Result<()> {
         assert_eq!(&response[12..20], &[198, 18, 0, 2, 198, 18, 0, 1]);
         assert_eq!(&response[28..30], &[0, 123]);
         assert_ne!(response[30] & 128, 0);
+    }
+    assert_eq!(service.traffic.receiver_count(), 0);
+    service.sample_once().await;
+    for proxy in [false, true] {
+        let rows = service.call("getTotalTraffic", &json!({"history":proxy})).await?;
+        assert!(!rows.as_array().unwrap().is_empty());
     }
     service.call("panel.setRunning", &json!(false)).await?;
     service.vpn_network_changed().await;

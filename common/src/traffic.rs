@@ -1,5 +1,41 @@
+use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+
+pub fn counters(sample: &Value) -> [u64; 2] {
+    ["upTotal", "downTotal"].map(|key| sample[key].as_u64().unwrap_or(0))
+}
+
+pub fn read(
+    history: &mut [History; 2],
+    method: &str,
+    args: &Value,
+    hour: u64,
+    fetch: impl FnOnce(bool) -> Result<Value>,
+) -> Result<Value> {
+    if method == "getTotalTraffic"
+        && let Some(proxy) = args["history"].as_bool()
+    {
+        return Ok(history[usize::from(proxy)].rows(hour));
+    }
+    let proxy = match args {
+        Value::Null => false,
+        Value::Bool(flag) => *flag,
+        _ => bail!("invalid_arguments"),
+    };
+    let sample = fetch(proxy)?;
+    let history = &mut history[usize::from(proxy)];
+    match method {
+        "getTraffic" => Ok(rate(&sample)),
+        "getTotalTraffic" => Ok(history.totals(&sample)),
+        "getTrafficSnapshot" => Ok(history.snapshot(hour, &sample)),
+        _ => bail!("not_implemented"),
+    }
+}
+
+fn rate(sample: &Value) -> Value {
+    json!({"up":sample["up"],"down":sample["down"]})
+}
 
 #[derive(Default)]
 pub struct History {
@@ -9,6 +45,16 @@ pub struct History {
 }
 
 impl History {
+    fn totals(&mut self, sample: &Value) -> Value {
+        let [up, down] = self.total(counters(sample));
+        json!({"up":up, "down":down})
+    }
+
+    pub fn snapshot(&mut self, hour: u64, sample: &Value) -> Value {
+        self.sample(hour, counters(sample));
+        json!({"rate":rate(sample), "total":self.totals(sample)})
+    }
+
     pub fn clear(&mut self, counters: [u64; 2]) {
         self.hours.clear();
         self.baseline = counters;
@@ -58,6 +104,62 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queries_and_events_use_independent_counters_and_the_same_snapshot() -> Result<()> {
+        let mut histories = [History::default(), History::default()];
+        let data = json!({"up":1,"down":2,"upTotal":100,"downTotal":200});
+        let tick = histories[0].snapshot(1, &data);
+        assert_eq!(
+            read(
+                &mut histories,
+                "getTrafficSnapshot",
+                &Value::Null,
+                1,
+                |_| Ok(data.clone())
+            )?,
+            tick
+        );
+        assert_eq!(
+            read(&mut histories, "getTraffic", &json!(false), 1, |_| Ok(
+                data.clone()
+            ))?,
+            tick["rate"]
+        );
+        histories[1].clear([80, 100]);
+        let proxy = read(
+            &mut histories,
+            "getTrafficSnapshot",
+            &json!(true),
+            1,
+            |only| {
+                assert!(only);
+                Ok(data)
+            },
+        )?;
+        assert_eq!(proxy["total"], json!({"up":20,"down":100}));
+        for (only, total) in [(true, 20), (false, 100)] {
+            let rows = read(
+                &mut histories,
+                "getTotalTraffic",
+                &json!({"history":only}),
+                1,
+                |_| panic!(),
+            )?;
+            assert_eq!(rows[0]["up"], total);
+        }
+        assert!(
+            read(
+                &mut histories,
+                "getTotalTraffic",
+                &json!({"history":"no"}),
+                1,
+                |_| panic!()
+            )
+            .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn aggregate_without_double_counting_across_reload() {

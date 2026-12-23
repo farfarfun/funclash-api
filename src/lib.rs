@@ -14,6 +14,7 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 #[cfg(unix)]
 pub use funclash_service::OpenTunnel;
+use funclash_common::rpc::{Channel, PANEL_VERSION as PROTOCOL};
 use funclash_service::{Network, Service};
 use serde_json::{Value, json};
 use std::{
@@ -38,8 +39,6 @@ pub use access::Access;
 
 #[cfg(unix)]
 static NETWORK_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
-
-const PROTOCOL: u8 = 2;
 
 fn frame(payload: Value) -> String {
     json!({"c":"core", "p":payload}).to_string()
@@ -253,7 +252,8 @@ async fn answer(
     queue: &mut VecDeque<Message>,
     call: &Value,
 ) -> Result<String> {
-    let id = call["id"].as_str().context("missing id")?;
+    let id = &call["id"];
+    ensure!(id.is_string(), "missing id");
     let method = call["method"].as_str().context("missing method")?;
     let name = method.to_owned();
     let args = call["arguments"].clone();
@@ -276,12 +276,10 @@ async fn answer(
             }
         }
     };
-    Ok(match result? {
-        Ok(value) => frame(json!({"id":id,"result":value})),
-        Err(_) => frame(
-            json!({"id":id,"error":{"code":"core_error","message":format!("{method} failed")}}),
-        ),
-    })
+    Ok(frame(match result {
+        Ok(answer) => Channel::Panel.reply(id, method, answer),
+        Err(_) => Channel::Panel.internal_error(id),
+    }))
 }
 
 async fn session(mut socket: WebSocket, host: Arc<Service>, access: Arc<Access>) -> Result<()> {

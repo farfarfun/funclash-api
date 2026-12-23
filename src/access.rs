@@ -1,4 +1,5 @@
 use super::*;
+use funclash_common::rpc::{PanelPermission, permission};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{sync::Mutex, time::SystemTime};
@@ -96,30 +97,14 @@ impl Access {
                 "revoked device"
             );
         }
-        let result = self.dispatch(host, actor.is_owner(), method, args).await;
-        if matches!(
-            method,
-            "panel.pair"
-                | "panel.revoke"
-                | "panel.setWebDav"
-                | "panel.setWebDavAuto"
-                | "panel.backupSubscriptions"
-                | "panel.restoreSubscriptions"
-                | "panel.updateProvider"
-                | "panel.editSubscription"
-                | "panel.importSubscription"
-                | "panel.updateSubscription"
-                | "panel.activateProfile"
-                | "panel.rollbackSubscription"
-                | "panel.deleteSubscription"
-                | "panel.setDnsOverrides"
-                | "panel.setAddedRules"
-                | "panel.selectProxy"
-                | "panel.setMode"
-                | "panel.setRunning"
-                | "panel.applyProfile"
-                | "panel.restartCore"
-        ) {
+        let policy = permission(method).context("not_implemented")?;
+        let result = match policy {
+            PanelPermission::OwnerRead | PanelPermission::OwnerWrite if !actor.is_owner() => {
+                Err(anyhow::anyhow!("owner required"))
+            }
+            _ => self.dispatch(host, method, args).await,
+        };
+        if matches!(policy, PanelPermission::OwnerWrite | PanelPermission::Write) {
             let id = match actor {
                 Actor::Owner => "owner",
                 Actor::Device(id) => id,
@@ -139,14 +124,10 @@ impl Access {
     async fn dispatch(
         &self,
         host: &Service,
-        owner: bool,
         method: &str,
         args: &Value,
     ) -> Result<Value> {
         match method {
-            "panel.audit" | "panel.devices" | "panel.pair" | "panel.revoke" if !owner => {
-                anyhow::bail!("owner required")
-            }
             "panel.audit" => Ok(json!(&*self.audit.lock().unwrap())),
             "panel.devices" => Ok(Value::Array(
                 self.devices
