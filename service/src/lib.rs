@@ -14,6 +14,7 @@ use tokio::{
 };
 
 mod activity;
+use funclash_common::activity::Activity;
 mod dashboard;
 mod network;
 pub use network::Network;
@@ -33,7 +34,7 @@ struct State {
     data: Profiles,
     engine: Option<Engine>,
     listener: Option<Running>,
-    activity: Option<activity::Activity>,
+    activity: Option<Activity>,
     logs: Option<dashboard::Logs>,
     history: [traffic::History; 2],
 }
@@ -47,7 +48,7 @@ impl State {
         let activity = registry
             .as_ref()
             .filter(|_| running)
-            .map(activity::Activity::new);
+            .map(|engine| Activity::new(engine.subscribe_connections(),engine.subscribe_dns()));
         if running {
             let next = engine.clone().context("missing active profile")?;
             next.traffic_by_outbound();
@@ -212,7 +213,7 @@ impl Service {
                     activity, engine, ..
                 } = &mut *state;
                 return match (activity, engine) {
-                    (Some(activity), Some(engine)) => activity.rows(engine, args),
+                    (Some(activity), Some(engine)) => activity.rows(||engine.connections(), args),
                     _ if args["view"] == "live" && args["paged"] == true => Ok(json!({"rows":[],"next":null})),
                     _ => Ok(json!([])),
                 };
@@ -540,7 +541,7 @@ impl Service {
             return;
         }
         let mut snapshot = history[0].current(&counters);
-        let (requests, dns) = activity.as_mut().map(activity::Activity::counts).unwrap_or_default();
+        let (requests, dns) = activity.as_mut().map(Activity::counts).unwrap_or_default();
         snapshot["requests"] = json!(requests);
         snapshot["dns"] = json!(dns);
         snapshot["live"] = json!(engine.connection_count());

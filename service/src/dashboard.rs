@@ -124,7 +124,7 @@ impl Service {
             }
             "connections" => {
                 let activity = state.activity.as_mut().context("inactive")?;
-                let rows = activity.rows(&engine, &json!({"view":"live","limit":50}))?;
+                let rows = activity.rows(||engine.connections(), &json!({"view":"live","limit":50}))?;
                 Ok(json!({"rows":rows}))
             }
             "close" | "closeAll" => {

@@ -649,7 +649,8 @@ async fn vpn_fd_handles_dns_reload_and_stop() -> Result<()> {
         assert_eq!(&response[28..30], &[0, 123]);
         assert_ne!(response[30] & 128, 0);
         let state = service.state.lock().await;
-        state.activity.as_ref().unwrap().assert_subscribed(state.engine.as_ref().unwrap());
+        let engine = state.engine.as_ref().unwrap();
+        assert!(state.activity.as_ref().unwrap().subscribed(engine.subscribe_connections(),engine.subscribe_dns()));
     }
     assert_eq!(service.traffic.receiver_count(), 0);
     service.sample_once().await;

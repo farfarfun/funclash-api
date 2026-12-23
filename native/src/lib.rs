@@ -18,6 +18,7 @@ use tokio::{
 
 #[cfg(target_os = "android")]
 mod android;
+mod activity;
 mod files;
 mod probes;
 use funclash_common::{probe, routing, rpc::{Channel, string}, traffic};
@@ -28,6 +29,7 @@ struct State {
     config: Value,
     engine: Option<Engine>,
     ranker: funclash_common::connections::Ranker,
+    activity: Option<funclash_common::activity::Activity>,
     running: Option<Running>,
     start_pending: bool,
     panel_port: u16,
@@ -195,18 +197,17 @@ impl Core {
             loop {
                 match requests.recv().await {
                     Ok(data) => {
-                        if tx.send(event("request", data)).await.is_err() {
+                        if let Some(row) = activity::request(data) && tx.send(event("request", row)).await.is_err() {
                             break;
                         }
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        for connection in snapshot.connections()["connections"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
+                        let mut current = snapshot.connections();
+                        let Some(rows) = current["connections"].as_array_mut() else {continue};
+                        for connection in rows.drain(..).take(512).filter_map(activity::request)
                         {
-                            if tx.send(event("request", connection.clone())).await.is_err() {
+                            if tx.send(event("request", connection)).await.is_err() {
                                 return;
                             }
                         }
@@ -219,7 +220,9 @@ impl Core {
             loop {
                 match dns.recv().await {
                     Ok(query) if tx.capacity() > tx.max_capacity() / 4 => {
-                        let _ = tx.try_send(event("dns", query));
+                        if let Some(row)=activity::dns(query) {
+                            let _ = tx.try_send(event("dns", row));
+                        }
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                     _ => {}
@@ -337,6 +340,9 @@ impl Core {
             self.subscribe(s, &engine, requests, dns);
         }
         s.ranker = Default::default();
+        s.activity = Some(funclash_common::activity::Activity::new(
+            engine.subscribe_connections(), engine.subscribe_dns(),
+        ));
         s.engine = Some(engine);
         s.config = config;
         s.uses_system_dns = uses_system_dns;
@@ -421,6 +427,7 @@ impl Core {
                     }
                     s.running = None;
                     s.ranker = Default::default();
+                    s.activity = None;
                     s.engine = None;
                     s.config = Value::Null;
                     s.start_pending = false;
@@ -603,8 +610,18 @@ impl Core {
                     })
                 });
             }
+            "getConnections" if a.get("activity").is_some() => {
+                let args=&a["activity"];
+                let State { engine, activity, .. }=&mut *s;
+                let page = match (engine, activity) {
+                    (Some(engine), Some(activity)) => activity.rows(|| engine.connections(), args)?,
+                    _ if args["view"] == "live" && args["paged"] == true => json!({"rows":[],"next":null}),
+                    _ => json!([]),
+                };
+                return Ok(json!({"activityVersion":1,"page":page}));
+            }
             "getConnections" => {
-                let mut snapshot = s.engine()?.connections();
+                let mut snapshot = activity::snapshot(s.engine()?.connections())?;
                 if a["ranked"] == true && let Some(rows) = snapshot["connections"].as_array_mut() {
                     s.ranker.rank(rows, std::time::Instant::now());
                 }

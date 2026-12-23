@@ -38,7 +38,6 @@ pub fn process_request(request: &str) -> Option<String> {
         "references" => Some(profile::resolve(&request)?.to_string()),
         "resource" => Some(resources::plan(&request)?.to_string()),
         "update" => updates::plan(&request),
-        "activityPage" => Some(activity::page(&request)?.to_string()),
         "activity" => activity::filter(&request),
         "logSummary" => activity::summary(&request),
         "groups" => profile::group_order(&request),

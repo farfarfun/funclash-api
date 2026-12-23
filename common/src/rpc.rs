@@ -22,7 +22,9 @@ fn error_code(channel: Channel, message: &str) -> &'static str {
         "rule_set_mixed" => "rule_set_mixed",
         "rule_set_empty" => "rule_set_empty",
         "rule_set_invalid" => "rule_set_invalid",
-        "stale probe" => "stale_state",
+        "unsupported activity version" => "unsupported_version",
+        "invalid cursor" | "invalid snapshot" | "invalid view" | "invalid activity view" | "query too long" => "invalid_arguments",
+        "stale probe" | "stale connection snapshot" => "stale_state",
         _ if channel == Channel::Native => "core_error",
         "invalid mode" | "invalid label" | "missing label" | "missing device" => {
             "invalid_arguments"
@@ -35,8 +37,7 @@ fn error_code(channel: Channel, message: &str) -> &'static str {
         | "stale update"
         | "inactive profile"
         | "stale subscription"
-        | "stale profile"
-        | "stale connection snapshot" => "stale_state",
+        | "stale profile" => "stale_state",
         _ => "core_error",
     }
 }

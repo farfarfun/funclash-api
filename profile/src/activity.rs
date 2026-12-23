@@ -14,33 +14,6 @@ pub fn dns(item: &Value) -> Value {
     json!({"host":item["domain"], "type":item["type"], "delay":item["delay"], "route":item["rcode"]})
 }
 
-pub(crate) fn page(input: &Value) -> Option<Value> {
-    let kind = input["view"].as_str()?;
-    let rows = input["rows"].as_array()?;
-    let limit = match kind {
-        "live" => 200,
-        "requests" | "dns" => 100,
-        _ => return None,
-    };
-    Some(Value::Array(
-        rows.iter()
-            .take(limit)
-            .map(|item| {
-                if kind == "dns" {
-                    return dns(item);
-                }
-                let mut row = connection(item);
-                if kind == "live" {
-                    for key in ["id", "uploadSpeed", "downloadSpeed"] {
-                        row[key] = item[key].clone();
-                    }
-                }
-                row
-            })
-            .collect(),
-    ))
-}
-
 fn text(v: &Value) -> &str {
     v.as_str().unwrap_or_default()
 }
@@ -149,23 +122,11 @@ mod tests {
     fn public_activity_does_not_forward_private_metadata() {
         let item = json!({"metadata":{"destinationIP":"10.0.0.1","processPath":"secret"},
             "chains":["route","secret"],"id":"a","upstream":"secret","domain":"example.org"});
-        for view in ["live", "requests", "dns"] {
-            let page = page(&json!({"view":view,"rows":vec![item.clone();201]})).unwrap();
-            assert!(!page.to_string().contains("secret"));
-            assert_eq!(
-                page.as_array().unwrap().len(),
-                if view == "live" { 200 } else { 100 }
-            );
-            assert_eq!(
-                page[0]["host"],
-                if view == "dns" {
-                    "example.org"
-                } else {
-                    "10.0.0.1"
-                }
-            );
-            assert_eq!(page[0].get("id").is_some(), view == "live");
-        }
+        let row=connection(&item);
+        assert_eq!(row["host"],"10.0.0.1");
+        assert!(row.get("id").is_none());
+        assert_eq!(dns(&item)["host"],"example.org");
+        assert!(!json!([row, dns(&item)]).to_string().contains("secret"));
     }
 
     #[test]

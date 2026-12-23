@@ -1,3 +1,4 @@
+pub mod activity;
 pub mod address;
 pub mod connections;
 pub mod routing;
