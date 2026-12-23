@@ -23,6 +23,7 @@ pub fn process_request(request: &str) -> Option<String> {
     match request["op"].as_str()? {
         "keys" => Some(indexing::keys(&request).unwrap_or_default().to_string()),
         "label" => Some(indexing::label(&request)?.to_string()),
+        "links" => Some(profile::links::edit(&request)?.to_string()),
         "editor" => Some(profile::editor::edit(&request).to_string()),
         "graph" => Some(profile::graph::check(&request)?.to_string()),
         "rules" => Some(profile::edit(&request)?.to_string()),

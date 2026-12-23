@@ -34,12 +34,7 @@ pub fn convert_share_links(links: &[String], reserved: Vec<String>) -> Option<(S
     let mut allocate = super::name_allocator(reserved);
     let lines = links.iter().map(|line| line.trim_end_matches([' ', '\r']));
     render(lines, |name, server| {
-        let name = name.trim();
-        let unnamed = name.is_empty()
-            || name
-                .strip_prefix('-')
-                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-        allocate(if unnamed { server } else { name }.to_owned())
+        allocate(super::links::base(&name, server).to_owned())
     })
 }
 

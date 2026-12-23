@@ -2,6 +2,7 @@ pub(crate) mod editor;
 use std::collections::{HashMap, HashSet};
 
 pub(crate) mod graph;
+pub(crate) mod links;
 mod import;
 pub use import::plan_import;
 pub use import::resolve;
