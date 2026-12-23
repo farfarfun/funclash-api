@@ -185,7 +185,7 @@ fn ss_credentials(auth: &str) -> Option<(String, String)> {
     Some((cipher.to_owned(), password.to_owned()))
 }
 
-fn decode(value: &str) -> Option<String> {
+pub(super) fn decode(value: &str) -> Option<String> {
     let mut parts = value.split('%');
     let mut result = parts.next()?.as_bytes().to_vec();
     for part in parts {
