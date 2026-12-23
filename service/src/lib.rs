@@ -176,7 +176,7 @@ impl Service {
                 .timeout(Duration::from_secs(20))
                 .build()?,
             dav_lock: Mutex::new(()),
-            probe_slots: tokio::sync::Semaphore::new(32),
+            probe_slots: tokio::sync::Semaphore::new(funclash_common::probe::MAX_CONCURRENT),
             updates,
             traffic: broadcast::channel(2).0,
         }))

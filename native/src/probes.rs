@@ -176,29 +176,8 @@ pub async fn invoke(
     method: &str,
     args: &Value,
     stamp: Value,
-    default_url: &str,
 ) -> Result<Value> {
     match method {
-        "asyncTestDelay" => {
-            use funclash_common::probe::{DEFAULT_URL, batch, measure};
-            let url = args["test-url"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(default_url);
-            let url = if url.is_empty() { DEFAULT_URL } else { url };
-            let ms = args["timeout"].as_u64().unwrap_or(5000).clamp(1, 120000) as u32;
-            if let Some(nodes) = args.get("nodes") {
-                return batch(nodes, ms, true, |name| {
-                    let engine = engine.clone();
-                    let url = url.to_owned();
-                    async move { engine.delay(&name, &url, ms).await }
-                })
-                .await;
-            }
-            let name = string(&args["proxy-name"])?;
-            let value = measure(engine.delay(name, url, ms), ms).await;
-            Ok(json!({"url":url,"name":name,"value":value}))
-        }
         "probe" => Ok(probe(
             engine,
             args,

@@ -228,28 +228,25 @@ impl Activity {
 
 impl Service {
     pub(super) async fn delays(&self, args: &Value) -> Result<Value> {
-        let names = args["nodes"].as_array().context("missing nodes")?;
-        ensure!((1..=probe::MAX_BATCH).contains(&names.len()), "invalid batch size");
-        let _slots = self.probe_slots.acquire_many(names.len() as u32).await?;
+        let id = string(&args["profileId"])?;
         let engine = {
             let state = self.state.lock().await;
-            ensure!(
-                state.data.active.as_deref() == Some(string(&args["profileId"])?),
-                "inactive profile"
-            );
+            ensure!(state.data.active.as_deref() == Some(id), "inactive profile");
             state.engine.clone().context("missing engine")?
         };
-        let detailed = args["details"] == true;
-        let timeout = if detailed {
-            args["timeout"].as_u64().unwrap_or(5000).clamp(1, 12000) as u32
-        } else {
-            5000
-        };
-        probe::batch(&args["nodes"], timeout, detailed, |name| {
-            let engine = engine.clone();
-            async move { engine.delay(&name, probe::DEFAULT_URL, timeout).await }
-        })
-        .await
+        let revision = engine.proxy_revision();
+        probe::schedule(
+            &self.probe_slots, probe::Origin::Panel, args,
+            || async {
+                let state = self.state.lock().await;
+                state.data.active.as_deref() == Some(id)
+                    && state.engine.as_ref().is_some_and(|e| e.proxy_revision() == revision)
+            },
+            |name, url, ms| {
+                let engine = engine.clone();
+                async move { engine.delay(&name, &url, ms).await }
+            },
+        ).await
     }
 }
 

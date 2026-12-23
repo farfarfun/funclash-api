@@ -22,6 +22,7 @@ fn error_code(channel: Channel, message: &str) -> &'static str {
         "rule_set_mixed" => "rule_set_mixed",
         "rule_set_empty" => "rule_set_empty",
         "rule_set_invalid" => "rule_set_invalid",
+        "stale probe" => "stale_state",
         _ if channel == Channel::Native => "core_error",
         "invalid mode" | "invalid label" | "missing label" | "missing device" => {
             "invalid_arguments"

@@ -552,6 +552,22 @@ async fn refresh_probe_and_switch_release_subscribers_and_slots() -> Result<()> 
     }
     let profiles = service.updates.borrow()["profiles"].clone();
     let slots = service.probe_slots.available_permits();
+    {
+        let held = service.probe_slots.acquire_many(slots as u32).await?;
+        let active = service.updates.borrow()["active"].clone();
+        let args = json!({"profileId":active,"nodes":["Tokyo"]});
+        let waiting = service.call("panel.delays", &args);
+        tokio::pin!(waiting);
+        tokio::select! {
+            biased;
+            _ = &mut waiting => panic!("probe bypassed the queue"),
+            _ = std::future::ready(()) => {}
+        }
+        service.call("panel.applyProfile", &Value::Null).await?;
+        drop(held);
+        assert_eq!(waiting.await.unwrap_err().to_string(), "stale probe");
+        assert_eq!(service.probe_slots.available_permits(), slots);
+    }
     for round in 0usize..16 {
         let active = service.updates.borrow()["active"].clone();
         let next = &profiles[(round + 1) % 2]["id"];
@@ -566,7 +582,10 @@ async fn refresh_probe_and_switch_release_subscribers_and_slots() -> Result<()> 
             service.call("panel.updateSubscription", &active),
             service.call("panel.activateProfile", next),
         );
-        assert!(probe?["Tokyo"].is_number());
+        match probe {
+            Ok(result) => assert!(result["Tokyo"].is_number()),
+            Err(error) => assert_eq!(error.to_string(), "stale probe"),
+        }
         refresh?;
         switch?;
         assert_eq!(&service.updates.borrow()["active"], next);

@@ -20,7 +20,7 @@ use tokio::{
 mod android;
 mod files;
 mod probes;
-use funclash_common::{routing, rpc::{Channel, string}, traffic};
+use funclash_common::{probe, routing, rpc::{Channel, string}, traffic};
 
 #[derive(Default)]
 struct State {
@@ -52,6 +52,7 @@ struct State {
 pub struct Core {
     state: Arc<Mutex<State>>,
     proxies: Arc<routing::ProxyCache>,
+    probe_slots: Arc<tokio::sync::Semaphore>,
     tx: mpsc::Sender<Vec<u8>>,
     sequence: Arc<AtomicU64>,
 }
@@ -133,6 +134,7 @@ impl Core {
         Self {
             state: Default::default(),
             proxies: Default::default(),
+            probe_slots: Arc::new(tokio::sync::Semaphore::new(probe::MAX_CONCURRENT)),
             sequence: Default::default(),
             tx,
         }
@@ -542,12 +544,28 @@ impl Core {
                 drop(s);
                 return files::compile(&home, engine, a).await;
             }
-            "asyncTestDelay" | "probe" | "outboundIp" | "serviceCheck" => {
+            "asyncTestDelay" => {
                 let engine = s.engine()?.clone();
-                let stamp = s.stamp();
+                let revision = engine.proxy_revision();
                 let url = s.test_url.clone();
                 drop(s);
-                return probes::invoke(&engine, method, a, stamp, &url).await;
+                return probe::schedule(
+                    &self.probe_slots, probe::Origin::Native(&url), a,
+                    || async {
+                        let state = self.state.lock().await;
+                        state.engine.as_ref().is_some_and(|e| e.proxy_revision() == revision)
+                    },
+                    |name, url, ms| {
+                        let engine = engine.clone();
+                        async move { engine.delay(&name, &url, ms).await }
+                    },
+                ).await;
+            }
+            "probe" | "outboundIp" | "serviceCheck" => {
+                let engine = s.engine()?.clone();
+                let stamp = s.stamp();
+                drop(s);
+                return probes::invoke(&engine, method, a, stamp).await;
             }
             "resetTraffic" => {
                 let engine = s.engine()?.clone();
