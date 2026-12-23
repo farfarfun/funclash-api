@@ -117,6 +117,30 @@ fn project(input: &Value, live: bool) -> Option<Value> {
     Some(Value::Object(config))
 }
 
+fn tunnel(input: &Value) -> Option<Value> {
+    let mut excluded = vec![];
+    if input["bypass"].as_bool()? {
+        excluded.extend(
+            [
+                "0.0.0.0/8",
+                "10.0.0.0/8",
+                "100.64.0.0/10",
+                "127.0.0.0/8",
+                "169.254.0.0/16",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                "224.0.0.0/4",
+                "255.255.255.255/32",
+                "fc00::/7",
+                "fe80::/10",
+                "ff00::/8",
+            ]
+            .map(Value::from),
+        );
+    }
+    Some(json!({"auto-route":true,"append":excluded}))
+}
+
 fn vpn(input: &Value) -> Option<Value> {
     let mut options = input["options"].clone();
     if !options.is_object() {
@@ -173,7 +197,15 @@ pub(crate) fn plan(input: &Value) -> Option<Value> {
         }
         "live" => return project(input, true),
         "setup" => return project(input, false),
+        "tun" => return tunnel(input),
         "vpn" => return vpn(input),
+        "vpnFlags" => {
+            let safe = input["safe"].as_bool()?;
+            json!({
+                "enable": !safe && input["enable"].as_bool()?,
+                "systemProxy": !safe && input["systemProxy"].as_bool()? && !input["authenticated"].as_bool()?
+            })
+        }
         "inputs" => {
             let custom = input["type"] == "custom";
             let normal = !custom && input["extension"] == "standard";
@@ -186,6 +218,29 @@ pub(crate) fn plan(input: &Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tunnel_options_gate_exclusions_and_protect_authenticated_listeners() {
+        let result = plan(&json!({"action":"tun","bypass":true})).unwrap();
+        assert_eq!(result["append"].as_array().unwrap().len(), 12);
+        assert_eq!(
+            plan(&json!({"action":"tun","bypass":false})).unwrap()["append"],
+            json!([])
+        );
+        assert_eq!(result["auto-route"], true);
+        let mut flags = json!({"action":"vpnFlags","safe":false,"enable":true,"systemProxy":true,"authenticated":true});
+        assert_eq!(
+            plan(&flags).unwrap(),
+            json!({"enable":true,"systemProxy":false})
+        );
+        flags["authenticated"] = false.into();
+        assert_eq!(plan(&flags).unwrap()["systemProxy"], true);
+        flags["safe"] = true.into();
+        assert_eq!(
+            plan(&flags).unwrap(),
+            json!({"enable":false,"systemProxy":false})
+        );
+    }
+
     #[test]
     fn newer_intents_fence_failures_and_cleanup_after_awaits() {
         let mut state = Intents::default();

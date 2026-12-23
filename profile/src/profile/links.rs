@@ -160,6 +160,39 @@ fn issues(input: &Value, reserved: Vec<String>) -> Option<Value> {
     Some(Value::Object(result))
 }
 
+fn batches(input: &Value) -> Option<Value> {
+    let mut seen = HashSet::new();
+    let mut result = vec![];
+    let mut shares = vec![];
+    let mut position = 0;
+    let schemes = input["schemes"].as_array()?;
+    for item in input["links"].as_array()? {
+        let link = item.as_str()?;
+        if !seen.insert(link) {
+            continue;
+        }
+        let share = link.split_once("://").is_some_and(|(scheme, rest)| {
+            !rest.is_empty()
+                && !link.contains('\n')
+                && schemes
+                    .iter()
+                    .any(|s| s.as_str().is_some_and(|s| scheme.eq_ignore_ascii_case(s)))
+        });
+        if share {
+            if shares.is_empty() {
+                position = result.len();
+            }
+            shares.push(link);
+        } else {
+            result.push(json!({"url":link,"shares":[]}));
+        }
+    }
+    if !shares.is_empty() {
+        result.insert(position, json!({"url":"","shares":shares}));
+    }
+    Some(Value::Array(result))
+}
+
 pub(crate) fn edit(input: &Value) -> Option<Value> {
     let mut reserved: Vec<String> = input["reserved"]
         .as_array()
@@ -169,6 +202,7 @@ pub(crate) fn edit(input: &Value) -> Option<Value> {
         .map(str::to_string)
         .collect();
     match input["action"].as_str()? {
+        "batches" => batches(input),
         "issues" => issues(input, reserved),
         "read" => read(input),
         "apply" => apply(input, reserved),
@@ -206,6 +240,17 @@ pub(crate) fn edit(input: &Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn batch_import_groups_shares_once_at_the_first_share() {
+        let input = json!({"action":"batches","schemes":["ss"],"links":["url1","ss://a","url2","ss://a","SS://b","url1"]});
+        assert_eq!(
+            edit(&input),
+            Some(json!([
+                {"url":"url1","shares":[]},{"url":"","shares":["ss://a","SS://b"]},{"url":"url2","shares":[]}
+            ]))
+        );
+    }
+
     #[test]
     fn repeated_links_are_consumed_in_order_and_hidden_rows_follow_their_anchor() {
         let mut input = json!({"action":"read","links":["a","","a","b"],"text":"a\na\n\nnew"});

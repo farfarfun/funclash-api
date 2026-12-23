@@ -1,11 +1,47 @@
 use serde_json::{json, Value};
 
+fn orphans(input: &Value) -> Option<Value> {
+    let live = input["live"].as_array()?;
+    let kind = input["kind"].as_str()?;
+    let ids = kind != "cache";
+    if !matches!(kind, "cache" | "profile" | "provider" | "script")
+        || live
+            .iter()
+            .any(|v| if ids { !v.is_i64() } else { !v.is_string() })
+    {
+        return None;
+    }
+    let live: std::collections::HashSet<_> = live.iter().collect();
+    let mut stale = vec![];
+    for (index, entry) in input["entries"].as_array()?.iter().enumerate() {
+        if entry[1].as_bool()? && kind != "provider" {
+            continue;
+        }
+        let name = entry[0].as_str()?;
+        let keep = if ids {
+            let name = name.trim();
+            let id = match name.strip_prefix("0x").or_else(|| name.strip_prefix("0X")) {
+                Some(hex) => u64::from_str_radix(hex, 16).ok().map(|v| v as i64),
+                None => name.parse::<i64>().ok(),
+            };
+            id.is_some_and(|id| live.contains(&Value::from(id)))
+        } else {
+            live.contains(&entry[0])
+        };
+        if !keep {
+            stale.push(index);
+        }
+    }
+    Some(json!(stale))
+}
+
 pub fn plan(input: &Value) -> Option<Value> {
     let item = &input["item"];
     let previous = &input["previous"];
     let before = &input["before"];
     let latest = &input["latest"];
     match input["action"].as_str()? {
+        "orphans" => orphans(input),
         "load" => {
             let remote = item["remote"].as_bool()?;
             let download = remote && (input["refresh"] == true || item["file"] != previous["file"]);
@@ -84,6 +120,19 @@ pub fn plan(input: &Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleanup_protects_live_files_and_unrelated_directories() {
+        let mut request = json!({"action":"orphans","kind":"profile","live":[17,9007199254740993_i64],
+            "entries":[["017",false],["9007199254740993",false],["0x11",false],["bad",false],["123",true]]});
+        assert_eq!(plan(&request).unwrap(), json!([3]));
+        request["kind"] = json!("provider");
+        assert_eq!(plan(&request).unwrap(), json!([3, 4]));
+        request["live"] = json!(["17"]);
+        assert!(plan(&request).is_none());
+        request["kind"] = json!("cache");
+        assert_eq!(plan(&request).unwrap(), json!([0, 1, 2, 3]));
+    }
 
     #[test]
     fn remote_edits_keep_the_new_label_and_never_reinstate_a_deleted_set() {
