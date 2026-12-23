@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{Mutex, broadcast, watch},
+    sync::{Mutex, MutexGuard, broadcast, watch},
     time::timeout,
 };
 
@@ -101,6 +101,9 @@ pub struct Service {
     client: Engine,
     key: vault::Key,
     state: Mutex<State>,
+    writer: Mutex<()>,
+    #[cfg(test)]
+    staging: Mutex<()>,
     proxies: routing::ProxyCache,
     dav_client: reqwest::Client,
     dav_lock: Mutex<()>,
@@ -172,6 +175,9 @@ impl Service {
             key,
             client: Engine::from_yaml("rules: ['MATCH,DIRECT']")?,
             state: Mutex::new(state),
+            writer: Mutex::new(()),
+            #[cfg(test)]
+            staging: Mutex::new(()),
             proxies: Default::default(),
             dav_client: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
@@ -232,7 +238,7 @@ impl Service {
                 }
                 let mut refreshed = old.clone();
                 timeout(Duration::from_secs(30), refreshed.refresh_provider(args)).await??;
-                let mut state = self.state.lock().await;
+                let (_writer, state) = self.begin_write().await;
                 let current = state.data.get(id)?;
                 if scheduled.is_some() && !current.settings.auto_update {
                     return Ok(json!(false));
@@ -241,7 +247,7 @@ impl Service {
                 let reload = state.data.active.as_deref() == Some(id) && !current.same_config(&refreshed);
                 let mut next = state.data.clone();
                 next.get_mut(id)?.apply_provider(refreshed)?;
-                self.commit(&mut state, next, reload).await?;
+                self.commit(state, next, reload).await?;
                 return Ok(json!(true));
             }
             "panel.getDnsOverrides" => {
@@ -300,7 +306,7 @@ impl Service {
             } else {
                 None
             };
-            let mut state = self.state.lock().await;
+            let (_writer, state) = self.begin_write().await;
             let mut next = state.data.clone();
             ensure!(
                 !next.profiles.iter().any(|p| p.id != id && p.url == source),
@@ -321,7 +327,7 @@ impl Service {
             }
             current.label = label.into();
             current.settings = settings;
-            self.commit(&mut state, next, reload).await?;
+            self.commit(state, next, reload).await?;
             return Ok(json!(true));
         }
 
@@ -348,7 +354,7 @@ impl Service {
                 Profile::download(&self.client, &url, &label),
             )
             .await??;
-            let mut state = self.state.lock().await;
+            let (_writer, state) = self.begin_write().await;
             let current = &state.data;
             let mut next = current.clone();
             if let Some(revision) = revision {
@@ -373,10 +379,10 @@ impl Service {
                 || args
                     .as_str()
                     .is_some_and(|id| Some(id) == next.active.as_deref());
-            self.commit(&mut state, next, reload).await?;
+            self.commit(state, next, reload).await?;
             return Ok(json!(true));
         }
-        let mut state = self.state.lock().await;
+        let (_writer, state) = self.begin_write().await;
         let current = &state.data;
         let mut next = current.clone();
         let reload = match method {
@@ -426,9 +432,12 @@ impl Service {
                 } else {
                     picks.insert(group.to_owned(), json!(proxy));
                 }
+                drop(state);
+                let mut staged = Some(self.stage(&next).await?);
+                let mut state = self.state.lock().await;
+                let current = &state.data;
                 let before = current.get(id)?.picks[group].as_str().unwrap_or_default();
                 let engine = state.engine.as_ref().context("missing active profile")?;
-                let mut staged = Some(next.stage(self.root.clone(), self.key).await?);
                 let outcome = funclash_profile::picks::select(
                     current.active.as_deref(), id, group, before, proxy, |op, member| {
                         std::future::ready(match op {
@@ -466,13 +475,24 @@ impl Service {
             "panel.applyProfile" | "panel.restartCore" => true,
             _ => bail!("not_implemented"),
         };
-        self.commit(&mut state, next, reload).await?;
+        self.commit(state, next, reload).await?;
         Ok(json!(true))
+    }
+
+    async fn begin_write(&self) -> (MutexGuard<'_, ()>, MutexGuard<'_, State>) {
+        let writer = self.writer.lock().await;
+        (writer, self.state.lock().await)
+    }
+
+    async fn stage(&self, next: &Profiles) -> Result<tempfile::NamedTempFile> {
+        #[cfg(test)]
+        let _gate = self.staging.lock().await;
+        next.stage(self.root.clone(), self.key).await
     }
 
     async fn commit(
         &self,
-        state: &mut State,
+        state: MutexGuard<'_, State>,
         mut next: Profiles,
         reload: bool,
     ) -> Result<()> {
@@ -481,8 +501,12 @@ impl Service {
         if toggle {
             next.started = next.running.then(now);
         }
-        let prepared = next.prepare(&state.data, self.port, reload).await?;
-        let staged = next.stage(self.root.clone(), self.key).await?;
+        // The writer guard serializes edits while readers keep the last committed snapshot.
+        let current = state.data.clone();
+        drop(state);
+        let prepared = next.prepare(&current, self.port, reload).await?;
+        let staged = self.stage(&next).await?;
+        let mut state = self.state.lock().await;
         let previous = state.engine.clone();
         if reload || toggle {
             let engine = if reload { prepared } else { previous.clone() };
@@ -490,7 +514,7 @@ impl Service {
         }
         if let Err(error) = staged.persist(self.root.join("profiles.enc")) {
             if reload || toggle {
-                state.activate(previous, state.data.running).await?;
+                state.activate(previous, current.running).await?;
             }
             return Err(error.error.into());
         }

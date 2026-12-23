@@ -794,3 +794,96 @@ async fn vpn_fd_handles_dns_reload_and_stop() -> Result<()> {
     assert!(!restored.running && restored.vpn.is_none());
     Ok(())
 }
+
+#[tokio::test]
+async fn slow_storage_keeps_reads_available_and_serializes_switch_and_stop() -> Result<()> {
+    use std::time::Instant;
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().to_owned();
+    let key = [2; 32];
+    let mut data = Profiles::load(&root, key).await?;
+    data.insert(profile(YAML)?)?;
+    let id = data.active.clone().unwrap();
+    let path = root.join("profiles.enc");
+    data.stage(root.clone(), key).await?.persist(&path)?;
+    let port = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+    let open = || Service::open(root.clone(), port, key, #[cfg(unix)] None);
+    let service = open().await?;
+    let mut next = data.clone();
+    let start = Instant::now();
+    let engine = next.prepare(&data, port, true).await?;
+    let prepare = start.elapsed().as_micros();
+    let start = Instant::now();
+    drop(next.stage(root.clone(), key).await?);
+    let stage = start.elapsed().as_micros();
+    service.call("panel.setRunning", &json!(true)).await?;
+    let start = Instant::now();
+    service.state.lock().await.activate(engine, true).await?;
+    let reload = start.elapsed().as_micros();
+    println!("storage_us prepare={prepare} stage={stage} reload={reload}");
+    let mut times = [vec![], vec![], vec![]];
+    for round in 0..20 {
+        if round > 0 {
+            tokio::task::yield_now().await;
+            service.call("panel.setRunning", &json!(true)).await?;
+        }
+        let choice = if round % 2 == 0 { "Paris" } else { "Tokyo" };
+        let request = json!({"profileId":id,"group":"Work","proxy":choice});
+        let hold = service.staging.lock().await;
+        let start = Instant::now();
+        let (switch, stop, read) = tokio::join!(
+            biased;
+            async {
+                service.call("panel.selectProxy", &request).await?;
+                Ok::<_, anyhow::Error>(start.elapsed().as_micros())
+            },
+            async {
+                service.call("panel.setRunning", &json!(false)).await?;
+                Ok::<_, anyhow::Error>(start.elapsed().as_micros())
+            },
+            async {
+                assert!(service.writer.try_lock().is_err());
+                assert!(service.state.try_lock().is_ok());
+                let rows = timeout(Duration::from_secs(1), service.call("getProxies", &Value::Null)).await??;
+                assert_ne!(rows["proxies"]["Work"]["now"], choice);
+                let read = start.elapsed().as_micros();
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                drop(hold);
+                Ok::<_, anyhow::Error>(read)
+            }
+        );
+        let (switch, stop, read) = (switch?, stop?, read?);
+        assert!(read < switch && switch <= stop);
+        assert!(service.state.lock().await.listener.is_none());
+        times[0].push(read);
+        times[1].push(switch);
+        times[2].push(stop);
+        assert_eq!(service.state.lock().await.data.get(&id)?.picks["Work"], choice);
+    }
+    for samples in &mut times {
+        samples.sort_unstable();
+    }
+    let [read, switch, stop] = times.map(|v| v[18]);
+    println!("storage_p95_us read={read} switch={switch} stop={stop}");
+
+    let original = root.join("good.enc");
+    fs::rename(&path, &original)?;
+    fs::create_dir(&path)?;
+    let mut changes = service.updates();
+    changes.borrow_and_update();
+    assert!(service.call("panel.setMode", &json!("global")).await.is_err());
+    let failed = json!({"profileId":id,"group":"Work","proxy":"Paris"});
+    assert!(service.call("panel.selectProxy", &failed).await.is_err());
+    assert!(!changes.has_changed()?);
+    assert_eq!(service.state.lock().await.data.mode, "rule");
+    assert_eq!(service.call("getProxies", &Value::Null).await?["proxies"]["Work"]["now"], "Tokyo");
+    fs::remove_dir(&path)?;
+    fs::rename(original, &path)?;
+    drop(service);
+    let restored = open().await?;
+    let state = restored.state.lock().await;
+    assert_eq!(state.data.get(&id)?.picks["Work"], "Tokyo");
+    assert!(!state.data.running);
+    Ok(())
+}

@@ -213,10 +213,10 @@ impl Service {
             }
             _ => bail!("not_implemented"),
         };
-        let mut state = self.state.lock().await;
+        let (_writer, state) = self.begin_write().await;
         let mut next = state.data.clone();
         next.webdav = settings;
-        self.commit(&mut state, next, false).await?;
+        self.commit(state, next, false).await?;
         Ok(json!(true))
     }
 
@@ -246,7 +246,7 @@ impl Service {
             .await
             .context("WebDAV timeout")
             .and_then(|r| r);
-        let mut state = self.state.lock().await;
+        let (_writer, mut state) = self.begin_write().await;
         let data = &mut state.data;
         ensure!(sources(&data.profiles) == baseline, "subscriptions changed during restore");
         if matches!(&result, Ok(profiles) if profiles.is_empty())
@@ -264,7 +264,7 @@ impl Service {
             Ok(profiles) => profiles,
             Err(error) => {
                 if !data.webdav.as_ref().is_some_and(|d| d.failed) {
-                    self.commit(&mut state, next, false).await?;
+                    self.commit(state, next, false).await?;
                 }
                 return Err(error);
             }
@@ -276,7 +276,7 @@ impl Service {
         }
         let reload = next.active != data.active;
         let added = next.profiles.len() - before;
-        self.commit(&mut state, next, reload).await?;
+        self.commit(state, next, reload).await?;
         Ok(json!(added))
     }
 }
