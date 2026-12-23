@@ -3,6 +3,7 @@ use funroute::{Engine, Running};
 use profiles::{Profile, Profiles, now};
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
     sync::Arc,
@@ -24,6 +25,8 @@ mod vault;
 mod webdav;
 
 const MAX_PROFILES: usize = 128;
+
+type RefreshFailures = HashMap<(u64, Value), (u32, u64)>;
 
 #[cfg(unix)]
 pub type OpenTunnel = Arc<dyn Fn(&Engine) -> Result<std::os::fd::OwnedFd> + Send + Sync>;
@@ -224,15 +227,20 @@ impl Service {
             "panel.updateProvider" => {
                 let id = string(&args["profileId"])?;
                 let old = self.state.lock().await.data.get(id)?.clone();
+                if scheduled.is_some_and(|version| !old.settings.auto_update || version != old.updated) {
+                    return Ok(json!(false));
+                }
                 let mut refreshed = old.clone();
                 timeout(Duration::from_secs(30), refreshed.refresh_provider(args)).await??;
                 let mut state = self.state.lock().await;
-                let mut next = state.data.clone();
-                let reload = next.active.as_deref() == Some(id);
-                let current = next.get_mut(id)?;
+                let current = state.data.get(id)?;
+                if scheduled.is_some() && !current.settings.auto_update {
+                    return Ok(json!(false));
+                }
                 ensure!(current.same_routing(&old), "stale provider");
-                let reload = reload && !current.same_config(&refreshed);
-                current.apply_provider(refreshed)?;
+                let reload = state.data.active.as_deref() == Some(id) && !current.same_config(&refreshed);
+                let mut next = state.data.clone();
+                next.get_mut(id)?.apply_provider(refreshed)?;
                 self.commit(&mut state, next, reload).await?;
                 return Ok(json!(true));
             }
@@ -548,29 +556,39 @@ impl Service {
         let _ = self.traffic.send(snapshot);
     }
 
+    async fn refresh_due(
+        &self,
+        method: &str,
+        due: Vec<(u64, Value)>,
+        failures: &mut RefreshFailures,
+        time: u64,
+    ) {
+        let mut previous = std::mem::take(failures);
+        for job in due {
+            let (version, args) = &job;
+            let (count, retry) = previous.remove(&job).unwrap_or_default();
+            if time < retry {
+                failures.insert(job, (count, retry));
+            } else if self.dispatch(method, args, Some(*version)).await.is_err() {
+                let retry = now().saturating_add(60_000 << count.min(4));
+                failures.insert(job, (count.saturating_add(1), retry));
+                eprintln!("Automatic {method} failed. Keeping the previous snapshot.");
+            }
+        }
+    }
+
     pub async fn refresh(&self) {
-        let mut failures = std::collections::HashMap::<String, (u64, u32, u64)>::new();
+        let mut subscriptions = RefreshFailures::new();
+        let mut providers = RefreshFailures::new();
         loop {
             let time = now();
-            let due: Vec<_> = self.state.lock().await.data.profiles.iter()
+            let due = self.state.lock().await.data.profiles.iter()
                 .filter(|p| p.due(time))
-                .map(|p| (p.id.clone(), p.updated))
+                .map(|p| (p.updated, json!(p.id)))
                 .collect();
-            failures.retain(|id, (version, _, _)| due.iter().any(|(key, rev)| key == id && rev == version));
-            for (id, version) in due {
-                if failures.get(&id).is_some_and(|(_, _, retry)| time < *retry) {
-                    continue;
-                }
-                if self.dispatch("panel.updateSubscription", &json!(id), Some(version)).await.is_err() {
-                    let (_, count, retry) = failures.entry(id).or_insert((version, 0, 0));
-                    *retry = now().saturating_add(60_000 << (*count).min(4));
-                    *count = count.saturating_add(1);
-                    eprintln!("Automatic subscription refresh failed. Keeping the previous nodes.");
-                } else {
-                    failures.remove(&id);
-                }
-            }
-            let providers: Vec<_> = self
+            self.refresh_due("panel.updateSubscription", due, &mut subscriptions, time).await;
+            let time = now();
+            let due = self
                 .state
                 .lock()
                 .await
@@ -578,13 +596,9 @@ impl Service {
                 .profiles
                 .iter()
                 .filter(|p| p.settings.auto_update)
-                .flat_map(|p| p.due_providers(now()))
+                .flat_map(|p| p.due_providers(time).into_iter().map(move |args| (p.updated, args)))
                 .collect();
-            for args in providers {
-                if self.call("panel.updateProvider", &args).await.is_err() {
-                    eprintln!("Could not refresh provider. Keeping the previous snapshot.");
-                }
-            }
+            self.refresh_due("panel.updateProvider", due, &mut providers, time).await;
             tokio::time::sleep(Duration::from_secs(60)).await;
         }
     }

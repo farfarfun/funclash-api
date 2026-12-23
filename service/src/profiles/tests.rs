@@ -120,24 +120,27 @@ rules: ['RULE-SET,domains,Team', 'MATCH,DIRECT']
     Ok(())
 }
 
+async fn respond(mut socket: tokio::net::TcpStream, body: &str) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut request = [0; 4096];
+    assert!(socket.read(&mut request).await? > 0);
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    socket.write_all(response.as_bytes()).await
+}
+
 async fn serve<const N: usize>(
     responses: impl FnOnce(&str) -> [String; N],
 ) -> Result<(String, tokio::task::JoinHandle<std::io::Result<()>>)> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}/sub", listener.local_addr()?);
     let bodies = responses(&url);
     let server = tokio::spawn(async move {
         for body in bodies {
-            let (mut socket, _) = listener.accept().await?;
-            let mut request = [0; 4096];
-            assert!(socket.read(&mut request).await? > 0);
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            );
-            socket.write_all(response.as_bytes()).await?;
+            respond(listener.accept().await?.0, &body).await?;
         }
         Ok::<_, std::io::Error>(())
     });
@@ -447,6 +450,106 @@ async fn provider_download_respects_configured_limit() -> Result<()> {
 }
 
 #[tokio::test]
+async fn disabling_updates_discards_queued_and_inflight_providers_but_allows_manual_refresh() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let service = Service::open(root.path().to_owned(), 7890, [4; 32], #[cfg(unix)] None).await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/sub", listener.local_addr()?);
+    let config = format!("proxy-providers:\n  work: {{type: http, url: {url}/nodes, interval: 1}}");
+    let import = json!({"url":url});
+    let accept = || async {
+        let (socket, _) = timeout(Duration::from_secs(5), listener.accept()).await??;
+        Ok::<_, anyhow::Error>(socket)
+    };
+    tokio::try_join!(service.call("panel.importSubscription", &import), async {
+        respond(accept().await?, &config).await?;
+        respond(accept().await?, "socks5://127.0.0.1:9020#Old").await?;
+        Ok(())
+    })?;
+    let profile = service.state.lock().await.data.profiles[0].clone();
+    let args = profile.due_providers(u64::MAX).pop().unwrap();
+    let update = "panel.updateProvider";
+    let scheduled = Some(profile.updated);
+    assert_eq!(service.dispatch(update, &args, Some(0)).await?, false);
+    let (result, before) = tokio::try_join!(service.dispatch(update, &args, scheduled), async {
+        let pending = accept().await?;
+        let edit = json!({"id":profile.id, "label":"Work", "settings":{"autoUpdate":false}});
+        service.call("panel.editSubscription", &edit).await?;
+        let before = fs::read(root.path().join("profiles.enc"))?;
+        respond(pending, "socks5://127.0.0.1:9020#Late").await?;
+        Ok(before)
+    })?;
+    assert_eq!(result, false);
+    assert_eq!(service.dispatch(update, &args, scheduled).await?, false);
+    assert_eq!(fs::read(root.path().join("profiles.enc"))?, before);
+    let (manual, _) = tokio::try_join!(service.call(update, &args), async {
+        respond(accept().await?, "socks5://127.0.0.1:9020#Manual").await?;
+        Ok(())
+    })?;
+    assert_eq!(manual, true);
+    assert_eq!(service.call("getProxies", &Value::Null).await?["proxies"]["Proxy"]["now"], "Manual");
+    let edit = json!({"id":profile.id, "label":"Work", "settings":{"autoUpdate":true}});
+    service.call("panel.editSubscription", &edit).await?;
+    for remove in [false, true] {
+        let current = service.state.lock().await.data.profiles[0].clone();
+        let args = current.due_providers(u64::MAX).pop().unwrap();
+        let (late, before) = tokio::join!(service.dispatch(update, &args, scheduled), async {
+            let pending = accept().await?;
+            if remove {
+                service.call("panel.deleteSubscription", &json!(profile.id)).await?;
+            } else {
+                tokio::try_join!(service.call(update, &args), async {
+                    respond(accept().await?, "socks5://127.0.0.1:9020#First").await?;
+                    Ok(())
+                })?;
+            }
+            let before = fs::read(root.path().join("profiles.enc"))?;
+            respond(pending, "socks5://127.0.0.1:9020#Late").await?;
+            Ok::<_, anyhow::Error>(before)
+        });
+        assert!(late.is_err());
+        assert_eq!(fs::read(root.path().join("profiles.enc"))?, before?);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_refreshes_back_off_by_source_and_revision() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let service = Service::open(root.path().to_owned(), 7890, [4; 32], #[cfg(unix)] None).await?;
+    let mut failures = RefreshFailures::new();
+    let update = "panel.updateProvider";
+    let job = |id: &str, kind: &str, version| {
+        (version, json!({"profileId":id, "type":kind, "name":"work", "updated":1}))
+    };
+    let proxy = job("1", "Proxy", 1);
+    let rule = job("1", "Rule", 1);
+    let other = job("2", "Proxy", 1);
+    let due = vec![proxy.clone(), rule.clone(), other.clone()];
+    let start = now();
+    service.refresh_due(update, due.clone(), &mut failures, start).await;
+    assert_eq!(failures.len(), 3);
+    let retry = failures[&proxy].1;
+    assert!(retry >= start + 60_000);
+    service.refresh_due(update, due, &mut failures, retry - 1).await;
+    assert_eq!(failures[&proxy], (1, retry));
+    service.refresh_due(update, vec![proxy.clone()], &mut failures, retry).await;
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[&proxy].0, 2);
+    assert!(failures[&proxy].1 >= start + 120_000);
+    failures.insert(proxy.clone(), (10, 0));
+    let capped = now();
+    service.refresh_due(update, vec![proxy.clone()], &mut failures, capped).await;
+    assert!((capped + 960_000..=now() + 960_000).contains(&failures[&proxy].1));
+    let replacement = job("1", "Proxy", 2);
+    service.refresh_due(update, vec![replacement.clone()], &mut failures, start).await;
+    assert_eq!(failures[&replacement].0, 1);
+    service.refresh_due(update, vec![], &mut failures, start).await;
+    assert!(failures.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn refresh_one_provider_keeps_siblings_and_rejects_stale_requests() -> Result<()> {
     let root = tempfile::tempdir()?;
     let open = || {
@@ -471,6 +574,9 @@ rules: ['RULE-SET,work,Proxy', 'MATCH,DIRECT']
         "socks5://127.0.0.1:9020#Home".into(),
         "socks5://127.0.0.1:9020#Home".into(),
         "# empty".into(),
+        "# empty".into(),
+        "socks5://127.0.0.1:9020#Second".into(),
+        "updated.example.org".into(),
     ]).await?;
     let service = open().await?;
     service
@@ -511,12 +617,22 @@ rules: ['RULE-SET,work,Proxy', 'MATCH,DIRECT']
     let before = fs::read(root.path().join("profiles.enc"))?;
     let rule = json!({"profileId":id,"type":"Rule","name":"work","updated":rows[1]["updated"]});
     assert!(service.call("panel.updateProvider", &rule).await.is_err());
-    server.await??;
     assert_eq!(before, fs::read(root.path().join("profiles.enc"))?);
     assert_eq!(
         service.call("getProxies", &Value::Null).await?["proxies"]["Proxy"]["now"],
         "Home"
     );
+    let mut failures = RefreshFailures::new();
+    let proxy = refreshed.due_providers(u64::MAX).pop().unwrap();
+    let failed = (profile.updated, rule);
+    let jobs = vec![failed.clone(), (profile.updated, proxy)];
+    service.refresh_due("panel.updateProvider", jobs, &mut failures, now()).await;
+    assert_eq!(failures.len(), 1);
+    let retry = failures[&failed].1;
+    assert_eq!(service.call("getProxies", &Value::Null).await?["proxies"]["Proxy"]["now"], "Second");
+    service.refresh_due("panel.updateProvider", vec![failed], &mut failures, retry).await;
+    assert!(failures.is_empty());
+    server.await??;
     Ok(())
 }
 
