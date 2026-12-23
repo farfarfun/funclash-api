@@ -7,6 +7,8 @@ pub use runtime::merge_dns;
 #[cfg(feature = "script")]
 pub mod script;
 mod yaml;
+#[cfg(target_arch = "wasm32")]
+mod wasm;
 
 pub fn digest(yaml: &[u8]) -> String {
     format!("{:x}", Md5::digest(yaml))
