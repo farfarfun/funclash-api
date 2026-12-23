@@ -1,0 +1,253 @@
+use crate::{recovery::Replacements, rows};
+use rusqlite::{params, Connection, Error, Result, TransactionBehavior};
+use serde_json::{json, Value};
+use std::{
+    collections::{HashMap, VecDeque},
+    fs::{self, File},
+    io::{Read, Write},
+    path::Path,
+};
+
+const MAX_SNAPSHOT: u64 = 2 << 20;
+const HISTORY: usize = 8;
+
+#[derive(Default)]
+pub struct Refreshes {
+    sequence: u64,
+    pending: HashMap<i64, (u64, Value)>,
+    history: VecDeque<Snapshot>,
+}
+
+struct Snapshot {
+    id: i64,
+    revision: Value,
+    bytes: Vec<u8>,
+    updated: Value,
+    quota: Value,
+}
+
+fn revision(row: &Value, file: &Path) -> Result<Value> {
+    let stamp = match fs::symlink_metadata(file) {
+        Ok(meta) if meta.is_file() => {
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .ok_or(Error::InvalidQuery)?;
+            json!([meta.len(), modified.as_secs(), modified.subsec_nanos()])
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Value::Null,
+        _ => return Err(Error::InvalidQuery),
+    };
+    Ok(json!([
+        row["url"],
+        row["ageSecretKey"],
+        row["lastUpdateDate"],
+        stamp
+    ]))
+}
+
+fn snapshot(path: &Path) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    match File::open(path) {
+        Ok(file) => {
+            file.take(MAX_SNAPSHOT + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| Error::InvalidQuery)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        _ => return Err(Error::InvalidQuery),
+    }
+    if bytes.len() as u64 > MAX_SNAPSHOT {
+        bytes.clear();
+    }
+    Ok(bytes)
+}
+
+impl Refreshes {
+    pub fn invalidate(&mut self, id: Option<i64>) {
+        self.pending
+            .retain(|key, _| id.is_some_and(|id| id != *key));
+        self.history
+            .retain(|item| id.is_some_and(|id| id != item.id));
+    }
+
+    pub fn execute(&mut self, db: &mut Connection, args: &Value) -> Result<Value> {
+        let id = args["id"].as_i64().ok_or(Error::InvalidQuery)?;
+        let op = args["op"].as_str().ok_or(Error::InvalidQuery)?;
+        let ticket = args["ticket"].as_u64();
+        let matches = self
+            .pending
+            .get(&id)
+            .is_some_and(|(token, _)| Some(*token) == ticket);
+        if op == "endRefresh" {
+            if matches {
+                self.pending.remove(&id);
+            }
+            return Ok(Value::Null);
+        }
+        if op == "commitRefresh" && !matches {
+            return Ok(Value::Null);
+        }
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut row = rows::query(&tx, "profiles", "id", &json!(id))?
+            .pop()
+            .ok_or(Error::InvalidQuery)?;
+        if row["type"] != "url" {
+            return Err(Error::InvalidQuery);
+        }
+        let home = Path::new(tx.path().ok_or(Error::InvalidQuery)?)
+            .parent()
+            .ok_or(Error::InvalidQuery)?
+            .to_owned();
+        let file = home.join(format!("profiles/{id}.yaml"));
+        let current = revision(&row, &file)?;
+        if op == "beginRefresh" {
+            if row["url"] != args["url"]
+                || row["ageSecretKey"].as_str().unwrap_or_default() != args["key"]
+            {
+                return Err(Error::InvalidQuery);
+            }
+            self.sequence = self.sequence.wrapping_add(1).max(1);
+            self.pending.insert(id, (self.sequence, current));
+            return Ok(json!(self.sequence));
+        }
+        let rollback = matches!(op, "stageRollback" | "commitRollback");
+        let staged = crate::archive::path(args, "staged").map_err(|_| Error::InvalidQuery)?;
+        let (updated, quota, bytes) = if rollback {
+            let old = self
+                .history
+                .iter()
+                .find(|s| s.id == id && s.revision == current)
+                .ok_or(Error::InvalidQuery)?;
+            if self.pending.contains_key(&id) || row["lastUpdateDate"] != args["expected"] {
+                return Err(Error::InvalidQuery);
+            }
+            if op == "stageRollback" {
+                let mut file = File::create_new(staged).map_err(|_| Error::InvalidQuery)?;
+                file.write_all(&old.bytes)
+                    .and_then(|_| file.sync_all())
+                    .map_err(|_| Error::InvalidQuery)?;
+                return Ok(Value::Null);
+            }
+            if snapshot(staged)? != old.bytes {
+                return Err(Error::InvalidQuery);
+            }
+            (old.updated.clone(), old.quota.clone(), vec![])
+        } else {
+            if self.pending.get(&id).map(|r| &r.1) != Some(&current) {
+                return Ok(Value::Null);
+            }
+            let now = args["updated"].as_i64().ok_or(Error::InvalidQuery)?;
+            let previous = row["lastUpdateDate"].as_i64().unwrap_or_default();
+            (
+                json!(now.max(previous.saturating_add(1))),
+                args["quota"].clone(),
+                snapshot(&file)?,
+            )
+        };
+        if fs::metadata(staged).map_err(|_| Error::InvalidQuery)?.len() == 0 {
+            return Err(Error::InvalidQuery);
+        }
+        tx.execute(
+            "UPDATE profiles SET last_update_date=?,subscription_info=? WHERE id=?",
+            params![
+                updated.as_i64(),
+                quota.as_object().map(|_| quota.to_string()),
+                id
+            ],
+        )?;
+        let mut files = Replacements::default();
+        files
+            .install_subscription(
+                &json!({"profile":{"id":id},"home":home,"staged":staged,"previous":true}),
+            )
+            .map_err(|_| Error::InvalidQuery)?;
+        let old_updated = row["lastUpdateDate"].take();
+        let old_quota = row["subscriptionInfo"].take();
+        row["lastUpdateDate"] = updated;
+        row["subscriptionInfo"] = quota;
+        let saved = revision(&row, &file)?;
+        let active = super::subscriptions::active(&tx)?.unwrap_or_else(|| args["active"].as_i64());
+        let apply = funclash_profile::updates::apply(id, active, args["apply"] == true);
+        tx.commit()?;
+        files.commit();
+        self.invalidate(Some(id));
+        if !bytes.is_empty() {
+            if self.history.len() >= HISTORY {
+                self.history.pop_front();
+            }
+            self.history.push_back(Snapshot {
+                id,
+                revision: saved,
+                bytes,
+                updated: old_updated,
+                quota: old_quota,
+            });
+        }
+        let history: Vec<_> = self.history.iter().map(|s| s.id).collect();
+        Ok(json!({"profile":row,"apply":apply,"history":history}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Store;
+
+    #[test]
+    fn stale_refresh_and_failed_commits_preserve_the_file_and_rollback() {
+        let root = std::env::temp_dir().join(format!(
+            "fc-refresh-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = root.join("profiles/4.yaml");
+        let temp = root.join("temp");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "old").unwrap();
+        fs::write(&temp, "new").unwrap();
+        let store = Store::open(root.join("database.sqlite").to_str().unwrap()).unwrap();
+        let call = |v: Value| -> Value {
+            serde_json::from_str(&store.request(&v.to_string()).unwrap()).unwrap()
+        };
+        call(
+            json!({"op":"saveProfiles","rows":[{"id":4,"type":"url","label":"x","url":"https://x","extendType":"standard","autoUpdateDurationMillis":0,"autoUpdate":true,"selectedMap":{},"unfoldSet":[]}]}),
+        );
+        let begin = json!({"op":"beginRefresh","id":4,"url":"https://x","key":""});
+        let mut refresh = json!({"op":"commitRefresh","id":4,"staged":temp,"updated":123,"ticket":call(begin.clone()),"active":4,"apply":true});
+        let ticket = call(begin);
+        assert_eq!(call(refresh.clone())["changes"], json!([]));
+        refresh["ticket"] = ticket;
+        let sql = |sql: &str| store.0.lock().unwrap().execute_batch(sql).unwrap();
+        sql("CREATE TABLE fail_on_commit(id INTEGER REFERENCES profiles(id) DEFERRABLE INITIALLY DEFERRED);
+            CREATE TRIGGER fail_refresh AFTER UPDATE ON profiles BEGIN INSERT INTO fail_on_commit VALUES(999); END;");
+        assert!(store.request(&refresh.to_string()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert!(call(json!({"op":"listProfiles"}))[0]["lastUpdateDate"].is_null());
+        sql("DROP TRIGGER fail_refresh");
+        fs::rename(&temp, root.join("missing")).unwrap();
+        assert!(store.request(&refresh.to_string()).is_err());
+        fs::rename(root.join("missing"), &temp).unwrap();
+        assert_eq!(call(refresh)["result"]["apply"], "reload");
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        fs::remove_file(&temp).unwrap();
+        let mut rollback =
+            json!({"op":"stageRollback","id":4,"staged":temp,"expected":123,"apply":true});
+        call(rollback.clone());
+        assert_eq!(fs::read(&temp).unwrap(), b"old");
+        rollback["op"] = json!("commitRollback");
+        fs::write(&temp, "tampered").unwrap();
+        assert!(store.request(&rollback.to_string()).is_err());
+        fs::write(&temp, "old").unwrap();
+        let result = call(rollback.clone());
+        assert!(result["result"]["profile"]["lastUpdateDate"].is_null());
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert!(store.request(&rollback.to_string()).is_err());
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+}

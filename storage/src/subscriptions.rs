@@ -164,15 +164,18 @@ mod tests {
     }
 }
 
-pub fn transition(db: &Connection, input: &Value) -> Result<Value> {
+pub fn active(db: &Connection) -> Result<Option<Option<i64>>> {
     use rusqlite::OptionalExtension;
-    let current: Option<Option<i64>> = db
-        .query_row(
-            "SELECT active FROM subscription_state WHERE slot=1",
-            [],
-            |row| row.get(0),
-        )
-        .optional()?;
+    db.query_row(
+        "SELECT active FROM subscription_state WHERE slot=1",
+        [],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+pub fn transition(db: &Connection, input: &Value) -> Result<Value> {
+    let current = active(db)?;
     let fallback = input["active"].as_i64();
     let active = current.unwrap_or(fallback);
     let ids = db

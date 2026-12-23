@@ -31,6 +31,8 @@ impl Command {
         let (action, topic) = match name {
             "revision" => ("revision", ""),
             "preview" => ("preview", ""),
+            "beginRefresh" | "endRefresh" | "stageRollback" | "commitRefresh"
+            | "commitRollback" => ("refresh", "Profiles"),
             "draftSubscription" => ("draftSubscription", ""),
             "activateSubscription" => ("activateSubscription", "CurrentProfile"),
             "deleteSubscription" => ("deleteSubscription", "*"),

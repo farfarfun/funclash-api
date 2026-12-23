@@ -11,16 +11,17 @@ mod legacy;
 mod migration;
 mod recovery;
 mod references;
+mod refresh;
 mod rows;
 mod subscriptions;
 
-pub struct Store(Mutex<Connection>);
+pub struct Store(Mutex<Connection>, Mutex<refresh::Refreshes>);
 
 impl Store {
     pub fn open(path: &str) -> Result<Self, String> {
         let mut db = Connection::open(path).map_err(|_| "cannot open profile database")?;
         migration::migrate(&mut db).map_err(|_| "cannot upgrade profile database")?;
-        Ok(Self(Mutex::new(db)))
+        Ok(Self(Mutex::new(db), Mutex::default()))
     }
 
     pub fn request(&self, request: &str) -> Result<String, String> {
@@ -29,7 +30,21 @@ impl Store {
         let operation =
             contract::Command::resolve(&mut input).ok_or("unknown storage operation")?;
         let mut db = self.0.lock().map_err(|_| "profile database unavailable")?;
-        let result = if !operation.query() {
+        let result = if operation.action == "refresh" {
+            let result = self
+                .1
+                .lock()
+                .map_err(|_| "history unavailable")?
+                .execute(&mut db, &input)
+                .map_err(|_| "subscription changed or unavailable")?;
+            match input["op"].as_str() {
+                Some("commitRefresh" | "commitRollback") if result.is_null() => {
+                    serde_json::json!({"changes":[],"result":null})
+                }
+                Some("commitRefresh" | "commitRollback") => operation.response(result),
+                _ => result,
+            }
+        } else if !operation.query() {
             let command = &input;
             let tx = db
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -54,6 +69,16 @@ impl Store {
             }
             tx.commit().map_err(|_| "cannot commit local data")?;
             files.commit();
+            match operation.action {
+                "restore" => self.1.lock().unwrap().invalidate(None),
+                "deleteSubscription" => self.1.lock().unwrap().invalidate(command["id"].as_i64()),
+                "saveSubscription" => self
+                    .1
+                    .lock()
+                    .unwrap()
+                    .invalidate(command["profile"]["id"].as_i64()),
+                _ => {}
+            }
             if matches!(
                 operation.action,
                 "deleteSubscription" | "resumeSubscriptions"

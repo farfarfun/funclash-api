@@ -114,7 +114,10 @@ pub fn write(db: &Connection, command: &crate::contract::Command, args: &Value) 
             let picks = profile["selectedMap"]
                 .as_object_mut()
                 .ok_or(Error::InvalidQuery)?;
-            if group.is_empty() || args["active"] != id {
+            if group.is_empty()
+                || args["active"] != id
+                || crate::subscriptions::active(db)?.is_some_and(|active| active != Some(id))
+            {
                 return Err(Error::InvalidQuery);
             }
             if proxy.is_empty() {
