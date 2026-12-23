@@ -137,11 +137,7 @@ mod tests {
 }
 
 pub fn read_mapping(text: &str) -> Result<Value> {
-    let mut options = serde_saphyr::Options::default();
-    options.with_snippet = false;
-    let value: Value = serde_saphyr::from_str_with_options(text, options)?;
-    anyhow::ensure!(value.is_object(), "expected a YAML mapping");
-    Ok(value)
+    funclash_profile::read_mapping(text).map_err(anyhow::Error::msg)
 }
 
 #[derive(Default)]

@@ -6,7 +6,7 @@ mod order;
 pub use order::delay_order;
 mod rules;
 mod subscription;
-pub use rules::{assemble, match_target, placeholder_range};
+pub use rules::prepend_rules;
 pub use subscription::{convert_share_links, convert_subscription};
 
 pub fn allocate_names(names: Vec<String>, reserved: Vec<String>) -> Vec<String> {

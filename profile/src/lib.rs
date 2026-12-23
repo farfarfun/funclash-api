@@ -1,31 +1,32 @@
 use md5::{Digest, Md5};
 
 pub mod profile;
+mod runtime;
+pub use runtime::merge_dns;
 #[cfg(feature = "script")]
 pub mod script;
+mod yaml;
 
 pub fn digest(yaml: &[u8]) -> String {
     format!("{:x}", Md5::digest(yaml))
 }
 
-pub fn assemble_profile(
-    before: Vec<u8>,
-    rules: Vec<u8>,
-    rule_count: u32,
-    after: Vec<u8>,
-    added: Vec<(String, bool)>,
-    match_target: Option<String>,
-) -> Option<(PreparedProfile, String)> {
-    let yaml = crate::profile::assemble(
-        before,
-        &rules,
-        rule_count,
-        &after,
-        added,
-        match_target.as_deref(),
-    )?;
+pub fn read_mapping(text: &str) -> Result<serde_json::Value, &'static str> {
+    let mut options = serde_saphyr::Options::default();
+    options.with_snippet = false;
+    let value: serde_json::Value =
+        serde_saphyr::from_str_with_options(text, options).map_err(|_| "invalid YAML")?;
+    if !value.is_object() {
+        return Err("expected a YAML mapping");
+    }
+    Ok(value)
+}
+
+pub fn prepare_profile(request: &str) -> Result<(PreparedProfile, String), String> {
+    let config = runtime::prepare(request).map_err(String::from)?;
+    let yaml = yaml::encode(&config);
     let digest = digest(&yaml);
-    Some((PreparedProfile { yaml }, digest))
+    Ok((PreparedProfile { yaml }, digest))
 }
 
 pub struct PreparedProfile {

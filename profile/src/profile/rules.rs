@@ -1,4 +1,4 @@
-use super::subscription::quoted;
+use serde_json::Value;
 
 fn trim(text: &str) -> &str {
     text.trim_matches(|ch: char| ch.is_whitespace() || ch == '\u{feff}')
@@ -29,65 +29,32 @@ pub fn placeholder_range(line: &str) -> Option<std::ops::Range<usize>> {
         .then_some(start..start + field.len())
 }
 
-pub fn assemble(
-    mut yaml: Vec<u8>,
-    rules: &[u8],
-    rule_count: u32,
-    after: &[u8],
-    added: Vec<(String, bool)>,
-    target: Option<&str>,
-) -> Option<Vec<u8>> {
-    let text = std::str::from_utf8(rules).ok()?;
-    if rule_count == 0 && !text.is_empty() {
-        return None;
+pub fn prepend_rules(
+    original: &mut Vec<Value>,
+    added: &[String],
+    explicit: Option<&str>,
+    require_target: bool,
+) -> Result<(), &'static str> {
+    if added.is_empty() {
+        return Ok(());
     }
-    let target = target.map(trim).filter(|s| !s.is_empty()).or_else(|| {
-        if !added.iter().any(|(_, placeholder)| *placeholder) {
-            return None;
+    let mut target = explicit.map(trim).filter(|name| !name.is_empty());
+    let mut original_lines = original.iter().rev().filter_map(Value::as_str);
+    let mut lines = Vec::with_capacity(added.len());
+    for rule in added {
+        let mut line = rule.clone();
+        if let Some(range) = placeholder_range(rule) {
+            target = target.or_else(|| original_lines.find_map(match_target));
+            if let Some(name) = target {
+                line.replace_range(range, name);
+            } else if require_target {
+                return Err("no MATCH rule");
+            }
         }
-        text.rsplit('\n').find_map(match_target)
-    });
-    yaml.reserve(rules.len() + rules.len() / 4 + after.len());
-    if rule_count == 0 && added.is_empty() {
-        yaml.extend_from_slice(b"rules: []\n");
-    } else {
-        yaml.extend_from_slice(b"rules:\n");
+        lines.push(Value::String(line));
     }
-    for (mut line, placeholder) in added {
-        if let (true, Some(target)) = (placeholder, target) {
-            line.replace_range(placeholder_range(&line)?, target);
-        }
-        write_rule(&mut yaml, &line)?;
-    }
-    // An embedded LF needs the Dart writer's literal block scalar.
-    if rule_count != 0 {
-        let mut count = 0;
-        for line in text.split('\n') {
-            write_rule(&mut yaml, line)?;
-            count += 1;
-        }
-        if count != rule_count {
-            return None;
-        }
-    }
-    yaml.extend_from_slice(after);
-    Some(yaml)
-}
-
-fn write_rule(out: &mut Vec<u8>, line: &str) -> Option<()> {
-    out.extend_from_slice(b"  - ");
-    if line
-        .bytes()
-        .all(|b| (32..127).contains(&b) && !matches!(b, b'"' | b'\\'))
-    {
-        out.push(b'"');
-        out.extend_from_slice(line.as_bytes());
-        out.push(b'"');
-    } else {
-        out.extend_from_slice(quoted(line)?.as_bytes());
-    }
-    out.push(b'\n');
-    Some(())
+    original.splice(..0, lines);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -95,69 +62,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn last_nonempty_match_only_replaces_the_placeholder_target() {
-        let lines = b"MATCH,first\n match , last ,extra\nMATCH, \nDOMAIN,x,DIRECT";
-        let yaml = assemble(
-            vec![],
-            lines,
-            4,
-            b"dns: {}\n",
-            vec![
-                ("IP-CIDR,MATCH,match,src,no-resolve".into(), true),
-                ("DOMAIN,MATCH,DIRECT".into(), false),
+    fn last_nonempty_match_only_replaces_policy_fields() {
+        let mut rules = [
+            "MATCH,first",
+            " match , last ,extra",
+            "MATCH, ",
+            "DOMAIN,x,DIRECT",
+        ]
+        .map(Value::from)
+        .to_vec();
+        prepend_rules(
+            &mut rules,
+            &[
+                "IP-CIDR,MATCH,match,src,no-resolve".into(),
+                "DOMAIN,MATCH,DIRECT".into(),
+                "SUB-RULE,(AND,((NETWORK,TCP),(DST-PORT,443))),MATCH".into(),
+                "DOMAIN-REGEX,^a{1,3}$,MATCH".into(),
+                "AND,((NETWORK,TCP),(DOMAIN,MATCH)),MATCH".into(),
             ],
             None,
+            true,
         )
         .unwrap();
-        let text = String::from_utf8(yaml).unwrap();
-        assert!(text.starts_with(
-            "rules:\n  - \"IP-CIDR,MATCH,last,src,no-resolve\"\n  - \"DOMAIN,MATCH,DIRECT\"\n"
-        ));
-        assert!(text.ends_with("  - \"DOMAIN,x,DIRECT\"\ndns: {}\n"));
-    }
-
-    #[test]
-    fn explicit_target_overrides_only_marked_rules() {
-        let yaml = assemble(
-            vec![],
-            b"MATCH,Original",
-            1,
-            &[],
-            vec![
-                ("DOMAIN-REGEX,^a{1,3}$, match ".into(), true),
-                ("SUB-RULE,(NETWORK,TCP),MATCH".into(), false),
-            ],
-            Some(" Work "),
-        )
-        .unwrap();
+        assert_eq!(rules[0], "IP-CIDR,MATCH,last,src,no-resolve");
+        assert_eq!(rules[1], "DOMAIN,MATCH,DIRECT");
         assert_eq!(
-            String::from_utf8(yaml).unwrap(),
-            "rules:\n  - \"DOMAIN-REGEX,^a{1,3}$,Work\"\n  - \"SUB-RULE,(NETWORK,TCP),MATCH\"\n  - \"MATCH,Original\"\n"
+            rules[2],
+            "SUB-RULE,(AND,((NETWORK,TCP),(DST-PORT,443))),MATCH"
         );
+        assert_eq!(rules[3], "DOMAIN-REGEX,^a{1,3}$,last");
+        assert_eq!(rules[4], "AND,((NETWORK,TCP),(DOMAIN,MATCH)),last");
+        assert_eq!(rules[5], "MATCH,first");
+        assert_eq!(rules[8], "DOMAIN,x,DIRECT");
     }
 
     #[test]
-    fn refuse_inconsistent_rule_metadata_instead_of_replacing_a_payload() {
-        assert!(assemble(vec![], b"MATCH,Proxy", 0, &[], vec![], None).is_none());
-        for rule in ["SUB-RULE,(NETWORK,TCP),MATCH", "DOMAIN,MATCH,DIRECT,MATCH"] {
-            assert!(assemble(
-                vec![],
-                b"MATCH,Proxy",
-                1,
-                &[],
-                vec![(rule.into(), true)],
-                None
-            )
-            .is_none());
-        }
-        let mut nested = "AND,((NETWORK,TCP),(DOMAIN,MATCH)),MATCH".to_string();
-        nested.replace_range(placeholder_range(&nested).unwrap(), "Work");
-        assert_eq!(nested, "AND,((NETWORK,TCP),(DOMAIN,MATCH)),Work");
-    }
-
-    #[test]
-    fn embedded_lf_or_controls_require_the_full_yaml_writer() {
-        assert!(assemble(vec![], b"first\nsecond", 1, &[], vec![], None).is_none());
-        assert!(assemble(vec![], b"a\tb", 1, &[], vec![], None).is_none());
+    fn missing_match_is_atomic_for_remote_edits_and_preserved_in_local_previews() {
+        let mut rules = vec![Value::from("MATCH, ")];
+        let extra = ["DOMAIN,test,DIRECT".into(), "MATCH,MATCH".into()];
+        assert!(prepend_rules(&mut rules, &extra, Some("  "), true).is_err());
+        assert_eq!(rules.len(), 1);
+        prepend_rules(&mut rules, &extra, None, false).unwrap();
+        assert_eq!(rules[1], "MATCH,MATCH");
+        prepend_rules(&mut rules, &extra, Some(" 香港 "), true).unwrap();
+        assert_eq!(rules[1], "MATCH,香港");
     }
 }

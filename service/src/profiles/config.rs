@@ -1,5 +1,5 @@
 use super::*;
-use funclash_profile::profile::{match_target, placeholder_range};
+use funclash_profile::profile::prepend_rules;
 
 const ROUTING_KEYS: &[&str] = &[
     "proxy-groups",
@@ -151,10 +151,8 @@ impl Profile {
             if config["dns"].is_null() {
                 config["dns"] = json!({});
             }
-            config["dns"]
-                .as_object_mut()
-                .context("invalid DNS")?
-                .extend(self.dns.as_ref().clone());
+            let dns = config["dns"].as_object_mut().context("invalid DNS")?;
+            funclash_profile::merge_dns(dns, self.dns.as_ref().clone());
         }
         Self::validate(&self.nodes, &mut config)?;
         if config["proxy-groups"].as_array().is_none_or(Vec::is_empty) {
@@ -174,18 +172,7 @@ impl Profile {
         }
         if !self.added_rules.is_empty() {
             let rules = config["rules"].as_array_mut().context("invalid rules")?;
-            let mut originals = rules.iter().rev().filter_map(Value::as_str);
-            let mut target = None;
-            let mut added = Vec::with_capacity(self.added_rules.len());
-            for rule in self.added_rules.iter() {
-                let mut line = rule.clone();
-                if let Some(range) = placeholder_range(rule) {
-                    target = target.or_else(|| originals.find_map(match_target));
-                    line.replace_range(range, target.context("no MATCH rule")?);
-                }
-                added.push(Value::String(line));
-            }
-            rules.splice(..0, added);
+            prepend_rules(rules, &self.added_rules, None, true).map_err(anyhow::Error::msg)?;
         }
         routing::normalize(&mut config)?;
         Ok(config)
