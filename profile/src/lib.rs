@@ -8,6 +8,7 @@ pub mod panel;
 pub mod picks;
 pub mod profile;
 mod quality;
+mod release;
 mod resources;
 pub mod route;
 mod runtime;
@@ -28,6 +29,7 @@ pub fn process_request(request: &str) -> Option<String> {
         "links" => Some(profile::links::edit(&request)?.to_string()),
         "panel" => Some(panel::plan(&request)?.to_string()),
         "cidr" => Some(cidr::subtract(&request).to_string()),
+        "release" => Some(release::plan(&request).to_string()),
         "quota" => Some(quota(request["header"].as_str()?).to_string()),
         "lifecycle" => Some(lifecycle::plan(&request)?.to_string()),
         "editor" => Some(profile::editor::edit(&request).to_string()),

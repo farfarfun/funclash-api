@@ -16,6 +16,21 @@ pub fn due(enabled: bool, updated: Option<i64>, interval: i64, now: i64) -> bool
 
 pub(crate) fn plan(input: &Value) -> Option<String> {
     let answer = match input["action"].as_str()? {
+        "notice" => {
+            const SOON: i64 = 3 * 86_400_000;
+            let now = input["now"].as_i64()?;
+            let end = input["expires"].as_i64();
+            let low = input["usage"].as_f64().is_some_and(|ratio| ratio > 0.9);
+            let (notice, next) = match end {
+                Some(at) if at <= now => ("expired", None),
+                Some(at) if at.saturating_sub(now) <= SOON => ("soon", end),
+                _ => (
+                    if low { "low" } else { "normal" },
+                    end.map(|at| at.saturating_sub(SOON)),
+                ),
+            };
+            json!({"notice":notice,"next":next})
+        }
         "due" => {
             let enabled = input["enabled"].as_bool()? && input["remote"].as_bool()?;
             let last = &input["updated"];
@@ -249,6 +264,28 @@ impl Updates {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expiry_precedes_quota_and_schedules_the_next_change() {
+        let notice = |expires: Option<i64>, usage: Option<f64>| {
+            let input = json!({"action":"notice","now":100,"expires":expires,"usage":usage});
+            serde_json::from_str::<Value>(&plan(&input).unwrap()).unwrap()
+        };
+        assert_eq!(
+            notice(Some(100), Some(1.0)),
+            json!({"notice":"expired","next":null})
+        );
+        assert_eq!(
+            notice(Some(259200100), Some(1.0)),
+            json!({"notice":"soon","next":259200100})
+        );
+        assert_eq!(
+            notice(Some(259200101), Some(0.91)),
+            json!({"notice":"low","next":101})
+        );
+        assert_eq!(notice(None, Some(0.9))["notice"], "normal");
+        assert_eq!(notice(None, None)["notice"], "normal");
+    }
 
     #[test]
     fn refresh_guards_edits_and_only_restores_the_committed_revision_once() {
