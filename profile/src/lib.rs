@@ -2,6 +2,7 @@ use md5::{Digest, Md5};
 
 mod activity;
 pub mod indexing;
+pub mod lifecycle;
 pub mod panel;
 pub mod picks;
 pub mod profile;
@@ -25,6 +26,7 @@ pub fn process_request(request: &str) -> Option<String> {
         "label" => Some(indexing::label(&request)?.to_string()),
         "links" => Some(profile::links::edit(&request)?.to_string()),
         "panel" => Some(panel::plan(&request)?.to_string()),
+        "lifecycle" => Some(lifecycle::plan(&request)?.to_string()),
         "editor" => Some(profile::editor::edit(&request).to_string()),
         "graph" => Some(profile::graph::check(&request)?.to_string()),
         "rules" => Some(profile::edit(&request)?.to_string()),
