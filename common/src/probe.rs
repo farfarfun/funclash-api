@@ -5,7 +5,7 @@ use tokio::{sync::Semaphore, task::JoinSet};
 
 pub const DEFAULT_URL: &str = "https://www.gstatic.com/generate_204";
 const MAX_BATCH: usize = 6;
-pub const MAX_CONCURRENT: usize = 32;
+pub use funclash_profile::profile::MAX_CONCURRENT;
 
 pub enum Origin<'a> {
     Native(&'a str),

@@ -18,16 +18,24 @@ await new Promise((resolve, reject) => {
   const timer = setTimeout(() => reject(new Error('worker did not respond')), 15000);
   self.postMessage = ([id, result]) => {
     messages.set(id, JSON.parse(result));
-    if (messages.size === 4) {
+    if (messages.size === 6) {
       clearTimeout(timer);
       resolve();
     }
   };
   [JSON.stringify(request), 'invalid', JSON.stringify({...request, sort: 'none'}),
-   JSON.stringify({op: 'quality', ip: '192.0.2.1'})]
+   JSON.stringify({op: 'quality', ip: '192.0.2.1'}),
+   JSON.stringify({op: 'selection', groups: {Main: request.proxies.Main},
+       selected: {Main: names[0]}, defaultUrl: 'a', delays: request.delays}),
+   JSON.stringify({op: 'selection', groups: {Main: request.proxies.Main},
+       selected: {Main: names[0]}, defaultUrl: 'a', batches: [{names: ['Main', ...names]}]})]
     .forEach((text, id) => self.onmessage({data: [id, text]}));
 });
 assert.deepEqual(messages.get(0), [['Main', [names.at(-1), ...names.slice(1, -1), names[0]]]]);
 assert.equal(messages.get(1), null);
 assert.deepEqual(messages.get(2), [['Main', names]]);
 assert.equal(messages.get(3).start.length, 3);
+assert.deepEqual(messages.get(4).selections.Main, [names[0], names[0], null]);
+assert.deepEqual(messages.get(4).hidden, {});
+assert.equal(messages.get(5).probes.length, names.length);
+assert.deepEqual(messages.get(5).probes[0], [names[0], 'a']);
