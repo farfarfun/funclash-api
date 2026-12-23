@@ -61,16 +61,26 @@ impl Live {
         self.previous = Some(std::mem::take(&mut self.current));
         self.current.revision = RandomState::new().hash_one(now).to_string();
         self.current.at = Some(now);
-        if let Some(rows) = snapshot["connections"].as_array_mut() {
-            self.ranker.rank(rows, now);
-            self.current.rows.extend(rows.iter().map(|item| {
-                let mut row = connection(item);
-                for key in ["id", "uploadSpeed", "downloadSpeed"] {
-                    row[key] = item[key].clone();
-                }
-                row
-            }));
+        let mut rows = snapshot.get_mut("connections")
+            .and_then(Value::as_array_mut).map(std::mem::take).unwrap_or_default();
+        #[cfg(test)]
+        let start = Instant::now();
+        self.ranker.rank(&mut rows, now);
+        #[cfg(test)]
+        let sort = start.elapsed();
+        for item in &mut rows {
+            let mut row = connection(item);
+            for key in ["id", "uploadSpeed", "downloadSpeed"] {
+                row[key] = item.get_mut(key).map(Value::take).unwrap_or_default();
+            }
+            *item = row;
         }
+        #[cfg(test)]
+        if matches!(rows.len(), 5000 | 20000) && self.previous.as_ref().unwrap().at.is_none() {
+            println!("live count={} rank_us={} project_us={}", rows.len(), sort.as_micros(),
+                     (start.elapsed() - sort).as_micros());
+        }
+        self.current.rows = rows;
     }
 
     fn search(&self, args: &Value) -> Result<Value> {
@@ -319,7 +329,7 @@ mod tests {
 
     #[test]
     fn live_search_uses_one_snapshot_and_filters_before_the_page_limit() -> Result<()> {
-        for count in [0, 200, 201, 1000, 5000] {
+        for count in [0, 200, 201, 1000, 5000, 20000] {
             let mut live = Live::default();
             let rows: Vec<_> = (0..count).map(|i| json!({
                 "id":i.to_string(), "download":count-i, "metadata":{"host":format!("host-{i}.test"),
@@ -327,6 +337,7 @@ mod tests {
             })).collect();
             live.update(json!({"connections":rows}), Instant::now());
             let mut args = json!({"query":"tcp 443 PROXY"});
+            let search = Instant::now();
             let mut pages = 0;
             let mut seen = 0;
             loop {
@@ -344,6 +355,7 @@ mod tests {
                 }
                 args["cursor"] = result["next"].clone();
             }
+            println!("live count={count} all_pages_us={}", search.elapsed().as_micros());
             assert_eq!(seen, count);
             assert_eq!(pages, ((count + 199) / 200).max(1));
             let bytes = live
@@ -393,6 +405,9 @@ mod tests {
             page(live.current.rows.iter(), &json!({"offset":999}), 200),
             json!([])
         );
+        live.update(json!({"connections":null}), now + Duration::from_secs(3));
+        live.update(snapshot(100), now + Duration::from_secs(4));
+        assert!(live.current.rows.iter().all(|row| row["downloadSpeed"] == 0));
     }
 }
 

@@ -23,14 +23,14 @@ impl Ranker {
         for row in rows.iter_mut() {
             let Some(id) = row["id"].as_str() else { continue };
             let totals = ["upload", "download"].map(|key| row[key].as_u64().unwrap_or_default());
-            let mut sample = previous.remove(id).unwrap_or_else(|| Sample {
+            let (key, mut sample) = previous.remove_entry(id).unwrap_or_else(|| (id.to_owned(), Sample {
                 at: now,
                 start: row["start"].as_str().and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok()),
                 totals,
                 speeds: [0; 2],
                 smoothed: 0.0,
                 position: usize::MAX,
-            });
+            }));
             let elapsed = now.saturating_duration_since(sample.at);
             if elapsed >= Duration::from_millis(500) {
                 let rates = [0, 1].map(|i| {
@@ -45,18 +45,20 @@ impl Ranker {
                 sample.totals = totals;
             }
             let [up, down] = sample.speeds;
-            self.0.insert(id.to_owned(), sample);
+            self.0.insert(key, sample);
             row["uploadSpeed"] = up.into();
             row["downloadSpeed"] = down.into();
         }
         rows.sort_by_cached_key(|row| {
             let id = row["id"].as_str().unwrap_or_default();
-            let sample = self.0.get(id);
+            let entry = self.0.get_key_value(id);
+            let sample = entry.map(|(_, sample)| sample);
             let bucket = sample.map_or(0, |s| u64::BITS - (s.smoothed as u64).leading_zeros());
             let position = sample.filter(|_| bucket > 0).map_or(0, |s| s.position);
             let traffic = row["upload"].as_u64().unwrap_or_default()
                 .saturating_add(row["download"].as_u64().unwrap_or_default());
-            (Reverse(bucket), position, Reverse(traffic), Reverse(sample.and_then(|s| s.start)), id.to_owned())
+            (Reverse(bucket), position, Reverse(traffic), Reverse(sample.and_then(|s| s.start)),
+             entry.map_or("", |(key, _)| key.as_str()))
         });
         for (position, row) in rows.iter().enumerate() {
             if let Some(sample) = row["id"].as_str().and_then(|id| self.0.get_mut(id)) {
