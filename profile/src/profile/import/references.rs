@@ -368,7 +368,7 @@ fn active_references(input: &Value) -> Value {
     json!({"rule":sets, "proxy":providers, "dns":proxies, "ntp":ntp})
 }
 
-pub(crate) fn resolve(input: &Value) -> Option<Value> {
+pub fn resolve(input: &Value) -> Option<Value> {
     let mut doc = input["overrides"].clone();
     if let Some(value) = input["server"].as_str() {
         let mut out = Vec::new();

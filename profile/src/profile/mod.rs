@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 pub(crate) mod graph;
 mod import;
 pub use import::plan_import;
-pub(crate) use import::resolve;
+pub use import::resolve;
 mod order;
 pub use order::{group_hidden, MAX_CONCURRENT};
 pub(crate) use order::{group_order, selection};

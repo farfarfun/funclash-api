@@ -1,0 +1,149 @@
+use crate::{references, rows};
+use rusqlite::{params, Connection, Error, Result};
+use serde_json::{json, Value};
+
+pub fn revision(db: &Connection) -> Result<String> {
+    let other: i64 = db.pragma_query_value(None, "data_version", |r| r.get(0))?;
+    Ok(format!("{other}:{}", db.total_changes()))
+}
+
+fn text<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
+    args[key].as_str().ok_or(Error::InvalidQuery)
+}
+fn number(args: &Value, key: &str) -> Result<i64> {
+    args[key].as_i64().ok_or(Error::InvalidQuery)
+}
+fn column(db: &Connection, sql: &str, arg: Option<String>) -> Result<Value> {
+    let mut stmt = db.prepare_cached(sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(arg), |r| match r.get_ref(0)? {
+        rusqlite::types::ValueRef::Integer(n) => Ok(n.into()),
+        _ => Ok(Value::String(r.get(0)?)),
+    })?;
+    rows.collect::<Result<Vec<_>>>().map(Value::Array)
+}
+
+pub fn read(db: &Connection, args: &Value) -> Result<Value> {
+    let table = args["table"].as_str().unwrap_or_default();
+    match text(args, "op")? {
+        "revision" => Ok(revision(db)?.into()),
+        "query" => rows::query(
+            db,
+            table,
+            args["filter"].as_str().unwrap_or_default(),
+            &args["arg"],
+        )
+        .map(Value::Array),
+        "ids" => column(
+            db,
+            match table {
+                "profiles" => "SELECT id FROM profiles ORDER BY id",
+                "scripts" => "SELECT id FROM scripts ORDER BY id",
+                "custom" => "SELECT id FROM profiles WHERE type='custom'",
+                _ => return Err(Error::InvalidQuery),
+            },
+            None,
+        ),
+        "providerFiles" => {
+            let mut stmt = db.prepare_cached(
+                "SELECT id,url FROM clash_providers WHERE kind='rule' ORDER BY id",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(funclash_profile::digest(
+                    format!("{}@{}", r.get::<_, i64>(0)?, r.get::<_, String>(1)?).as_bytes(),
+                ))
+            })?;
+            Ok(json!(rows.collect::<Result<Vec<_>>>()?))
+        }
+        "names" => column(
+            db,
+            "SELECT DISTINCT name FROM proxy_groups WHERE profile_id IS NOT CAST(? AS INTEGER)",
+            Some(args["except"].as_i64().unwrap_or(i64::MIN).to_string()),
+        ),
+        "count" => {
+            let sql = match table {
+                "rules" => "SELECT COUNT(*) FROM rules WHERE profile_id=?",
+                "proxy_groups" => "SELECT COUNT(*) FROM proxy_groups WHERE profile_id=?",
+                _ => return Err(Error::InvalidQuery),
+            };
+            db.query_row(sql, [number(args, "owner")?], |r| {
+                Ok(json!([r.get::<_, i64>(0)?]))
+            })
+        }
+        "using" => references::using(db, text(args, "kind")?, text(args, "name")?),
+        "targets" => {
+            let sql=match table{
+                "rules"=>"SELECT DISTINCT profile_id,rule_target FROM rules WHERE profile_id IS NOT NULL AND rule_target IN (SELECT value FROM json_each(?))",
+                "proxy_dialers"=>"SELECT DISTINCT profile_id,target FROM proxy_dialers WHERE target IN (SELECT value FROM json_each(?))",
+                _=>return Err(Error::InvalidQuery)
+            };
+            let mut stmt = db.prepare_cached(sql)?;
+            let values = stmt.query_map([args["names"].to_string()], |r| {
+                Ok(json!([r.get::<_, i64>(0)?, r.get::<_, String>(1)?]))
+            })?;
+            values.collect::<Result<Vec<_>>>().map(Value::Array)
+        }
+        _ => Err(Error::InvalidQuery),
+    }
+}
+
+fn touch(db: &Connection, url: &str) -> Result<()> {
+    db.execute("INSERT INTO icon_records(url,last_accessed) VALUES(?,CAST(unixepoch('subsec')*1000 AS INTEGER)) ON CONFLICT(url) DO UPDATE SET last_accessed=excluded.last_accessed",[url])?;
+    db.execute("DELETE FROM icon_records WHERE rowid IN (SELECT rowid FROM icon_records ORDER BY last_accessed DESC,rowid DESC LIMIT -1 OFFSET 1000)",[])?;
+    Ok(())
+}
+
+pub fn write(db: &Connection, args: &Value) -> Result<Value> {
+    let table = args["table"].as_str().unwrap_or_default();
+    let owner = || number(args, "owner");
+    let items = || args["rows"].as_array().ok_or(Error::InvalidQuery);
+    let before = db.total_changes();
+    let mut changes = Value::Null;
+    match text(args, "op")? {
+        "save" => {
+            if !args["rename"].is_null() {
+                changes = references::rename(db, &args["rename"])?
+            }
+            if let Some(icon) = args["icon"].as_str() {
+                touch(db, icon)?
+            }
+            rows::put(db, table, items()?, false, None, false)?;
+        }
+        "replace" => rows::replace(db, table, items()?, args["owner"].as_i64())?,
+        "remove" => rows::remove(db, table, &args["ids"])?,
+        "restore" => rows::restore(db, args)?,
+        "import" => rows::put(db, "profiles", items()?, false, None, true)?,
+        "order" => {
+            db.execute(
+                "UPDATE rules SET \"order\"=? WHERE id=?",
+                params![text(args, "order")?, number(args, "id")?],
+            )?;
+        }
+        "enable" => {
+            db.execute(
+                "DELETE FROM disabled_rules WHERE profile_id=? AND rule_id=?",
+                [owner()?, number(args, "id")?],
+            )?;
+        }
+        "clearDialer" => {
+            db.execute(
+                "DELETE FROM proxy_dialers WHERE profile_id=? AND proxy_id=?",
+                [owner()?, number(args, "id")?],
+            )?;
+        }
+        "renameTarget" => {
+            references::targets(db, table, owner()?, text(args, "old")?, text(args, "new")?)?;
+        }
+        "forget" => {
+            db.execute("DELETE FROM icon_records WHERE url=?", [text(args, "url")?])?;
+        }
+        "icon" => {
+            let rows = rows::query(db, "icon_records", "url", &args["url"])?;
+            if !rows.is_empty() || args["put"] == true {
+                touch(db, text(args, "url")?)?
+            }
+            return Ok(Value::Array(rows));
+        }
+        _ => return Err(Error::InvalidQuery),
+    }
+    Ok(json!({"affected":db.total_changes()-before,"profiles":changes}))
+}

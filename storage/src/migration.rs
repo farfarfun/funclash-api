@@ -23,7 +23,7 @@ fn add(db: &Connection, table: &str, fields: &[(&str, &str)]) -> Result<()> {
     Ok(())
 }
 
-fn order(mut index: usize) -> String {
+pub(crate) fn order(mut index: usize) -> String {
     let digits = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
     let mut size = 1;
     let mut limit = digits.len();
