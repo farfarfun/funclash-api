@@ -202,6 +202,65 @@ fn port_error(port: i64, others: &[Value]) -> Value {
     }
 }
 
+pub fn valid_core(config: &Value) -> bool {
+    if !matches!(config["mode"].as_str(), Some("rule" | "global" | "direct")) {
+        return false;
+    }
+    let mut ports = Vec::new();
+    for field in [
+        "mixed-port",
+        "port",
+        "socks-port",
+        "redir-port",
+        "tproxy-port",
+    ] {
+        let Some(port) = config[field].as_i64() else {
+            return false;
+        };
+        if port == 0 && field != "mixed-port" {
+            continue;
+        }
+        if !port_error(port, &ports).is_null() {
+            return false;
+        }
+        ports.push(port.into());
+    }
+    match config["external-controller"].as_str() {
+        Some("") | None => true,
+        Some("127.0.0.1:9090") => {
+            config["secret"].as_str().is_some_and(|s| !s.is_empty())
+                && !ports.contains(&json!(9090))
+        }
+        _ => false,
+    }
+}
+
+fn setting_change(input: &Value) -> Option<Value> {
+    let before = &input["before"];
+    let after = &input["after"];
+    let patch = &after["patchClashConfig"];
+    if !valid_core(patch) {
+        return Some(json!("reject"));
+    }
+    let mut live = before["checkCertificate"] != after["checkCertificate"];
+    let old = &before["networkProps"];
+    let new = &after["networkProps"];
+    if old["appendSystemDns"] != new["appendSystemDns"] {
+        return Some(json!("apply"));
+    }
+    live |= old["authentication"] != new["authentication"]
+        || old["bypassPrivateRoute"] != new["bypassPrivateRoute"];
+    for (key, value) in patch.as_object()? {
+        if before["patchClashConfig"][key] != *value {
+            if !LIVE.contains(&key.as_str()) {
+                return Some(json!("apply"));
+            }
+            live = true;
+        }
+    }
+    Some(json!(if live { "update" } else { "none" }))
+}
+
 fn switch_port(input: &Value) -> Option<Value> {
     let port = input["port"].as_i64()?;
     let ports = input["ports"].as_array()?;
@@ -258,6 +317,13 @@ pub(crate) fn plan(input: &Value) -> Option<Value> {
         "live" => return project(input, true),
         "setup" => return project(input, false),
         "tun" => return tunnel(input),
+        "settings" => return setting_change(input),
+        "restartVpn" => json!(
+            !input["running"].is_null()
+                && !input["next"].is_null()
+                && input["next"] != input["running"]
+                && input["next"] != input["previous"]
+        ),
         "vpn" => return vpn(input),
         "vpnFlags" => {
             let safe = input["safe"].as_bool()?;
@@ -278,6 +344,24 @@ pub(crate) fn plan(input: &Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn validates_runtime_settings_and_selects_only_one_apply_path() {
+        let core = json!({"mixed-port":7890,"port":0,"socks-port":0,"redir-port":0,"tproxy-port":0,"mode":"rule"});
+        let before = json!({"patchClashConfig":core});
+        let mut request = json!({"action":"settings","before":before,"after":before});
+        assert_eq!(plan(&request).unwrap(), "none");
+        request["after"]["patchClashConfig"]["mode"] = json!("global");
+        assert_eq!(plan(&request).unwrap(), "update");
+        request["after"]["patchClashConfig"]["hosts"] = json!({"example":"0.0.0.0"});
+        assert_eq!(plan(&request).unwrap(), "apply");
+        request["after"]["patchClashConfig"]["socks-port"] = json!(7890);
+        assert_eq!(plan(&request).unwrap(), "reject");
+        let mut vpn = json!({"action":"restartVpn","running":null,"next":{"enable":true}});
+        assert_eq!(plan(&vpn).unwrap(), false);
+        vpn["running"] = json!({"enable":false});
+        assert_eq!(plan(&vpn).unwrap(), true);
+    }
+
     #[test]
     fn exit_evidence_cannot_create_a_failed_boot_or_override_a_user_stop() {
         let mut input = json!({"action":"boot","record":{"stage":"running","profileId":3,"startedAt":1,

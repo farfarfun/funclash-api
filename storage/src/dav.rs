@@ -12,7 +12,7 @@ pub struct DavRequest {
     redirects: u8,
 }
 
-fn http(url: &Url) -> bool {
+pub(crate) fn http(url: &Url) -> bool {
     matches!(url.scheme(), "http" | "https")
         && url.host().is_some()
         && url.username().is_empty()

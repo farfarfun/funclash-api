@@ -13,6 +13,7 @@ mod recovery;
 mod references;
 mod refresh;
 mod rows;
+mod settings;
 mod subscriptions;
 
 pub struct Store(Mutex<Connection>, Mutex<refresh::Refreshes>);
@@ -30,7 +31,10 @@ impl Store {
         let operation =
             contract::Command::resolve(&mut input).ok_or("unknown storage operation")?;
         let mut db = self.0.lock().map_err(|_| "profile database unavailable")?;
-        let result = if operation.action == "refresh" {
+        let result = if operation.action == "settings" {
+            settings::execute(&db, &input)
+                .map_err(|_| "invalid or unavailable business settings")?
+        } else if operation.action == "refresh" {
             let result = self
                 .1
                 .lock()
