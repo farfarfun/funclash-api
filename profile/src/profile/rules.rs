@@ -57,6 +57,254 @@ pub fn prepend_rules(
     Ok(())
 }
 
+fn parse(line: &str, known: &[Value], strict: bool) -> Option<Value> {
+    let kind = line.split(',').next()?.trim().to_uppercase();
+    let mut item = super::import::parse_rule(line);
+    if !known.iter().any(|k| k.as_str() == Some(kind.as_str())) {
+        if strict {
+            return None;
+        }
+        item["ruleAction"] = Value::from("DOMAIN");
+        if kind.is_empty() {
+            return Some(serde_json::json!({"ruleAction":"DOMAIN","ruleTarget":"DIRECT"}));
+        }
+    }
+    item.as_object_mut()?.shift_remove("id");
+    Some(item)
+}
+
+pub(crate) fn render(item: &Value) -> Option<String> {
+    let kind = item["ruleAction"].as_str()?;
+    let mut line = kind.replace('_', "-");
+    let mut append = |s: &str| {
+        if !s.is_empty() {
+            line.push(',');
+            line.push_str(s);
+        }
+    };
+    if kind != "MATCH" {
+        let content = if kind == "RULE_SET" {
+            "ruleProvider"
+        } else {
+            "content"
+        };
+        append(item[content].as_str().unwrap_or_default());
+    }
+    let target = if kind == "SUB_RULE" {
+        "subRule"
+    } else {
+        "ruleTarget"
+    };
+    append(item[target].as_str().unwrap_or_default());
+    if matches!(
+        kind,
+        "GEOIP" | "IP_ASN" | "IP_CIDR" | "IP_CIDR6" | "IP_SUFFIX" | "RULE_SET"
+    ) {
+        if item["src"] == true {
+            append("src");
+        }
+        if item["noResolve"] == true {
+            append("no-resolve");
+        }
+    }
+    Some(line)
+}
+
+fn payload_error(item: &Value) -> Option<&'static str> {
+    let value = item["content"].as_str()?.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let kind = item["ruleAction"].as_str()?;
+    match kind {
+        "NETWORK" => {
+            return (!value.eq_ignore_ascii_case("tcp") && !value.eq_ignore_ascii_case("udp"))
+                .then_some("network")
+        }
+        "DST_PORT" | "SRC_PORT" | "IN_PORT" | "UID" | "DSCP" => {}
+        _ => return None,
+    }
+    let mut maximum = None;
+    for (index, segment) in value.split([',', '/']).enumerate() {
+        if index >= 28 {
+            return Some("numberRange");
+        }
+        if segment.trim().is_empty() {
+            continue;
+        }
+        for (n, part) in segment.trim().split('-').enumerate() {
+            if n > 1 {
+                return Some("numberRange");
+            }
+            let token = part.replace(['[', ']', ' '], "");
+            let number = match token
+                .strip_prefix("0x")
+                .or_else(|| token.strip_prefix("0X"))
+            {
+                Some(hex) => i64::from_str_radix(hex, 16),
+                None => token.parse::<i64>(),
+            };
+            let Ok(bound) = number else {
+                return Some("numberRange");
+            };
+            maximum = Some(maximum.unwrap_or(0).max(bound));
+        }
+    }
+    match maximum {
+        None => Some("numberRange"),
+        Some(n) if kind == "DSCP" && n > 63 => Some("dscpRange"),
+        _ => None,
+    }
+}
+
+fn save_error(item: &Value) -> Option<&'static str> {
+    if let Some(error) = payload_error(item) {
+        return Some(error);
+    }
+    let empty = |key: &str| item[key].as_str().unwrap_or_default().is_empty();
+    let kind = item["ruleAction"].as_str()?;
+    match kind {
+        "RULE_SET" if empty("ruleProvider") => return Some("provider"),
+        "MATCH" | "RULE_SET" => {}
+        _ if empty("content") => return Some("content"),
+        _ => {}
+    }
+    if kind == "SUB_RULE" {
+        empty("subRule").then_some("subRule")
+    } else {
+        empty("ruleTarget").then_some("target")
+    }
+}
+
+fn editor_text(input: &str) -> Option<String> {
+    let line = trim(input);
+    if line.is_empty()
+        || line.starts_with('#')
+        || line
+            .strip_suffix([':', '：'])
+            .is_some_and(|s| s.trim_end().eq_ignore_ascii_case("rules"))
+    {
+        return None;
+    }
+    let value = line.strip_prefix('-').unwrap_or(line).trim_start();
+    if value.starts_with(['\'', '"']) {
+        return Some(serde_saphyr::from_str::<String>(value).unwrap_or_else(|_| value.to_owned()));
+    }
+    Some(
+        value
+            .split_once(" #")
+            .map_or(value, |(before, _)| before.trim_end())
+            .to_owned(),
+    )
+}
+
+pub(crate) fn edit(request: &Value) -> Option<Value> {
+    use serde_json::json;
+    use std::collections::{HashMap, VecDeque};
+
+    let known = || request["types"].as_array().map(Vec::as_slice);
+    match request["action"].as_str()? {
+        "parse" => {
+            let known = known()?;
+            let items = request["lines"]
+                .as_array()?
+                .iter()
+                .map(|s| parse(s.as_str()?, known, false))
+                .collect::<Option<Vec<_>>>()?;
+            Some(Value::Array(items))
+        }
+        "saveError" => Some(json!(save_error(&request["rule"]))),
+        "validate" => Some(json!(payload_error(&request["rule"]))),
+        "render" => {
+            let items = request["rules"]
+                .as_array()?
+                .iter()
+                .map(render)
+                .collect::<Option<Vec<_>>>()?;
+            if request["editor"] != true {
+                return Some(json!(items));
+            }
+            let mut text = String::new();
+            for line in items {
+                text.push_str("- ");
+                if line.contains(": ") || line.contains(" #") || line.ends_with(':') {
+                    text.push('\'');
+                    text.push_str(&line.replace('\'', "''"));
+                    text.push('\'');
+                } else {
+                    text.push_str(&line);
+                }
+                text.push('\n');
+            }
+            Some(text.into())
+        }
+        "decode" => {
+            let mut ids: HashMap<String, VecDeque<i64>> = HashMap::new();
+            for item in request["previous"].as_array()? {
+                ids.entry(render(item)?)
+                    .or_default()
+                    .push_back(item["id"].as_i64()?);
+            }
+            let known = known()?;
+            let mut rules = Vec::new();
+            for (index, input) in request["text"].as_str()?.lines().enumerate() {
+                let Some(value) = editor_text(input) else {
+                    continue;
+                };
+                let Some(mut item) = parse(&value, known, true) else {
+                    return Some(json!({"error":index+1}));
+                };
+                if let Some(id) = ids.get_mut(&render(&item)?).and_then(VecDeque::pop_front) {
+                    item["id"] = id.into();
+                }
+                rules.push(json!({"line":index+1,"rule":item}));
+            }
+            Some(json!({"rules":rules}))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod editor_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn editor_keeps_duplicate_ids_and_original_line_numbers() {
+        let mut request = json!({
+            "action":"decode", "types":["DOMAIN","MATCH"],
+            "previous":[{"id":4,"ruleAction":"MATCH","ruleTarget":"A"},{"id":9,"ruleAction":"MATCH","ruleTarget":"A"}],
+            "text":"rules:\n- MATCH,A\n# comment\n- 'DOMAIN,it''s #1,B'\n- match,A"
+        });
+        let result = edit(&request).unwrap();
+        let rules = &result["rules"];
+        assert_eq!(save_error(&rules[0]["rule"]), None);
+        assert_eq!(
+            save_error(&json!({"ruleAction":"RULE_SET"})),
+            Some("provider")
+        );
+        assert_eq!(
+            save_error(&json!({"ruleAction":"SUB_RULE","content":"x"})),
+            Some("subRule")
+        );
+        assert_eq!(rules[0]["rule"]["id"], 4);
+        assert_eq!(rules[2]["rule"]["id"], 9);
+        assert_eq!(rules[1]["line"], 4);
+        assert_eq!(rules[1]["rule"]["content"], "it's #1");
+        request["text"] = json!("rules：\n- INVALID,1");
+        assert_eq!(edit(&request).unwrap()["error"], 2);
+        assert_eq!(
+            payload_error(&json!({"ruleAction":"DSCP","content":"1-64"})),
+            Some("dscpRange")
+        );
+        assert_eq!(
+            payload_error(&json!({"ruleAction":"NETWORK","content":"TcP"})),
+            None
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

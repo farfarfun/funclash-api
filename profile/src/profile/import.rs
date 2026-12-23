@@ -9,6 +9,10 @@ pub(crate) use references::resolve;
 type Fields = Map<String, Value>;
 type Names = HashMap<String, String>;
 
+pub(super) fn parse_rule(line: &str) -> Value {
+    references::rule(line, &Names::new(), &Names::new())
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct App {

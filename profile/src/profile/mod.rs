@@ -9,6 +9,7 @@ pub(crate) use order::{group_order, selection};
 mod rules;
 mod subscription;
 pub use rules::prepend_rules;
+pub(crate) use rules::{edit, render};
 pub use subscription::{convert_share_links, convert_subscription};
 
 pub fn allocate_names(names: Vec<String>, reserved: Vec<String>) -> Vec<String> {

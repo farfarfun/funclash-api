@@ -5,6 +5,17 @@ use std::{fs, path::PathBuf};
 
 type Fields = Map<String, Value>;
 
+fn rule_lines<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    Vec::<Value>::deserialize(deserializer)?
+        .into_iter()
+        .map(|value| match value {
+            Value::String(text) => Ok(text),
+            item => crate::profile::render(&item)
+                .ok_or_else(|| serde::de::Error::custom("invalid rule")),
+        })
+        .collect()
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Request {
@@ -16,7 +27,9 @@ struct Request {
     keep_empty_dns: bool,
     append_system_dns: bool,
     proxy_groups: Vec<Value>,
+    #[serde(deserialize_with = "rule_lines")]
     rules: Vec<String>,
+    #[serde(deserialize_with = "rule_lines")]
     added_rules: Vec<String>,
     default_ua: String,
     authentication: Vec<String>,
