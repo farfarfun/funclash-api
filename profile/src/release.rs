@@ -62,10 +62,14 @@ pub fn plan(request: &Value) -> Value {
     let release = &request["release"];
     let stable = stable(release);
     if let Some(abi) = request["abi"].as_str() {
-        return stable
+        let download = stable
             .filter(|(_, v)| *v > [0; 3])
-            .and_then(|(tag, _)| asset(release, tag, abi))
-            .unwrap_or(Value::Null);
+            .and_then(|(tag, _)| asset(release, tag, abi));
+        let notice = (download.is_none() && release["assets"].is_array()).then_some(match abi {
+            "android_arm" | "android_x64" | "macos_x64" => "onDemand",
+            _ => "pending",
+        });
+        return json!({"asset":download,"notice":notice});
     }
     let current = request["current"]
         .as_str()
@@ -78,6 +82,16 @@ pub fn plan(request: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_asset_distinguishes_on_demand_targets_and_redirects() {
+        for (abi, notice) in [("android_arm", "onDemand"), ("linux_arm64", "pending")] {
+            let mut request = json!({"release":{"tag_name":"v3.0.19"}, "abi":abi});
+            assert!(plan(&request)["notice"].is_null());
+            request["release"]["assets"] = json!([]);
+            assert_eq!(plan(&request)["notice"], notice);
+        }
+    }
 
     #[test]
     fn only_newer_stable_tags_trigger_an_update() {
