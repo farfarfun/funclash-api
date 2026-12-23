@@ -8,6 +8,9 @@ publish = false
 [workspace]
 
 [dependencies]
+anyhow = "1"
+rand = "0.8"
+ring = "0.17"
 funclash-profile = { path = "../profile" }
 rusqlite = { version = "0.38", features = ["bundled"] }
 serde_json = { version = "1", features = ["preserve_order"] }

@@ -17,6 +17,7 @@ mod refresh;
 mod rows;
 mod settings;
 mod subscriptions;
+mod vault;
 
 pub struct Store(
     Mutex<Connection>,
