@@ -91,7 +91,7 @@ pub fn proxies(mut nodes: Value, config: &Value) -> Value {
     names.retain(|&name| nodes[name]["all"].is_array());
     for &name in &names {
         if !nodes[name]["hidden"].is_boolean() {
-            nodes[name]["hidden"] = (name == "GLOBAL").into();
+            nodes[name]["hidden"] = funclash_profile::profile::group_hidden(name, &nodes[name]).into();
         }
     }
     let mut response = json!({"all":names});

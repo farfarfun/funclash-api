@@ -208,8 +208,20 @@ fn plan(request: &Value) -> Option<Vec<(&str, Vec<&str>)>> {
     Some(groups)
 }
 
+pub fn group_hidden(name: &str, node: &Value) -> bool {
+    node["hidden"].as_bool().unwrap_or(name == "GLOBAL")
+}
+
 pub(crate) fn group_order(request: &Value) -> Option<String> {
-    serde_json::to_string(&plan(request)?).ok()
+    let groups = plan(request)?;
+    if request["visibility"] != true {
+        return serde_json::to_string(&groups).ok();
+    }
+    let rows: Vec<_> = groups
+        .into_iter()
+        .map(|(name, members)| (name, group_hidden(name, &request["proxies"][name]), members))
+        .collect();
+    serde_json::to_string(&rows).ok()
 }
 
 #[cfg(test)]
@@ -278,6 +290,19 @@ mod tests {
         data["selected"]["Nested"] = json!("invalid");
         assert_eq!(plan(&data).unwrap()[0].1[0], "a");
         assert!(group_order(&Value::Null).is_none());
+    }
+
+    #[test]
+    fn legacy_groups_without_visibility_still_offer_their_members() {
+        let mut request = json!({"all":["Work","GLOBAL"], "sort":"none", "visibility":true,
+            "proxies":{"Work":{"type":"Selector","all":["A"]},"GLOBAL":{"type":"Selector","all":[]},"A":{}}});
+        let rows = |r: &Value| serde_json::from_str::<Value>(&group_order(r).unwrap()).unwrap();
+        assert_eq!(
+            rows(&request),
+            json!([["Work", false, ["A"]], ["GLOBAL", true, []]])
+        );
+        request["proxies"]["GLOBAL"]["hidden"] = false.into();
+        assert_eq!(rows(&request)[1][1], false);
     }
 
     #[test]

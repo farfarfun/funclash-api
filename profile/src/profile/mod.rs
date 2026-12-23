@@ -6,7 +6,7 @@ mod import;
 pub use import::plan_import;
 pub(crate) use import::resolve;
 mod order;
-pub use order::MAX_CONCURRENT;
+pub use order::{group_hidden, MAX_CONCURRENT};
 pub(crate) use order::{group_order, selection};
 mod rules;
 mod subscription;
