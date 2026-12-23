@@ -43,6 +43,7 @@ use std::{ffi::CStr, os::raw::c_char, sync::Mutex, thread};
 use tokio::sync::oneshot;
 
 struct Host {
+    link: String,
     stop: oneshot::Sender<()>,
     worker: thread::JoinHandle<()>,
 }
@@ -61,7 +62,7 @@ impl Host {
         key: [u8; 32],
         network: Network,
         tunnel: Option<OpenTunnel>,
-    ) -> Result<(Self, String)> {
+    ) -> Result<Self> {
         let (stop, stopped) = oneshot::channel();
         let (ready, address) = oneshot::channel();
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -76,9 +77,12 @@ impl Host {
                 }
             });
         })?;
-        let host = Self { stop, worker };
+        let mut host = Self { stop, worker, link: String::new() };
         match address.blocking_recv() {
-            Ok((link, _)) => Ok((host, link)),
+            Ok((link, _)) => {
+                host.link = link;
+                Ok(host)
+            }
             Err(error) => {
                 host.shutdown();
                 Err(error.into())
@@ -135,9 +139,10 @@ unsafe extern "C" fn funclash_open(
         }
         _ => return false,
     };
-    let Ok((host, link)) = Host::start(path.into(), unsafe { *key }, network, tunnel) else {
+    let Ok(host) = Host::start(path.into(), unsafe { *key }, network, tunnel) else {
         return false;
     };
+    let link = &host.link;
     if link.len() >= 128 {
         host.shutdown();
         return false;
@@ -150,8 +155,13 @@ unsafe extern "C" fn funclash_open(
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn funclash_close() {
+unsafe extern "C" fn funclash_close(link: *const c_char) {
+    if link.is_null() {
+        return;
+    }
+    let owner = unsafe { CStr::from_ptr(link) }.to_bytes();
     if let Ok(mut slot) = HOST.lock()
+        && slot.as_ref().is_some_and(|host| host.link.as_bytes() == owner)
         && let Some(host) = slot.take()
     {
         host.shutdown();
@@ -205,10 +215,12 @@ fn local_panel_rotates_credentials_and_releases_directory() -> Result<()> {
     let first = open().context("start")?;
     assert!(first.to_bytes().starts_with(b"http://127.0.0.1:"));
     assert!(open().is_none());
-    funclash_close();
-    funclash_close();
+    unsafe { funclash_close(first.as_ptr()) };
     let second = open().context("restart")?;
-    funclash_close();
+    unsafe { funclash_close(first.as_ptr()) };
+    assert!(funclash_alive());
+    unsafe { funclash_close(second.as_ptr()) };
+    assert!(!funclash_alive());
     assert_ne!(
         first.to_str()?.split_once('#').unwrap().1,
         second.to_str()?.split_once('#').unwrap().1

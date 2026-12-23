@@ -170,7 +170,15 @@ pub(super) fn command(dir: &Path, api: i32, args: Value) -> Result<Value> {
         "preflight" => {
             let _ = Policy::load(dir, limit)?;
             ensure!(available(network(dir)?.port), "port_in_use");
-            Ok(json!({"session":rand::random::<u128>().to_string()}))
+            let attempt = json!({"session":rand::random::<u128>().to_string()});
+            save(dir, "vpn-attempt.json", &attempt)?;
+            Ok(attempt)
+        }
+        "currentAttempt" => {
+            let session = args["session"].as_str().context("missing session")?;
+            session.parse::<u128>()?;
+            let latest: Value = serde_json::from_reader(fs::File::open(dir.join("vpn-attempt.json"))?)?;
+            Ok(json!(latest["session"] == session))
         }
         "reportFailure" | "failure" => {
             let session = args["session"].as_str().context("missing session")?;
@@ -259,6 +267,21 @@ mod tests {
             json!({"action":"select","mode":"only","selected":"org.a\norg.b","input":"org.b","add":false}),
         )?;
         assert_eq!(filtered["names"], json!(["org.a"]));
+        Ok(())
+    }
+
+    #[test]
+    fn superseded_attempt_cannot_stop_the_next_vpn() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let current = |id: &str| command(dir, 23, json!({"action":"currentAttempt","session":id}));
+        assert!(current("123").is_err());
+        save(dir, "vpn-attempt.json", json!({"session":"123"}))?;
+        assert_eq!(current("123")?, true);
+        save(dir, "vpn-attempt.json", json!({"session":"456"}))?;
+        assert_eq!(current("123")?, false);
+        assert_eq!(current("456")?, true);
+        assert!(current("").is_err());
         Ok(())
     }
 
