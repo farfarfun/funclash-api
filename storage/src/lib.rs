@@ -8,6 +8,7 @@ mod dav;
 pub use dav::DavRequest;
 mod legacy;
 mod migration;
+mod recovery;
 mod references;
 mod rows;
 
@@ -34,7 +35,14 @@ impl Store {
                 }
             }
             let result = commands::write(&tx, command).map_err(|_| "cannot save local data")?;
+            let mut files = recovery::Replacements::default();
+            if matches!(command["op"].as_str(), Some("restore" | "import")) {
+                files
+                    .apply(command)
+                    .map_err(|_| "cannot install backup files")?;
+            }
             tx.commit().map_err(|_| "cannot commit local data")?;
+            files.commit();
             result
         } else {
             commands::read(&db, &input).map_err(|_| "cannot read local data")?

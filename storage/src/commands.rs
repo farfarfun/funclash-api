@@ -26,6 +26,7 @@ pub fn read(db: &Connection, args: &Value) -> Result<Value> {
     let table = args["table"].as_str().unwrap_or_default();
     match text(args, "op")? {
         "revision" => Ok(revision(db)?.into()),
+        "preview" => crate::recovery::preview(db, args),
         "query" => rows::query(
             db,
             table,
