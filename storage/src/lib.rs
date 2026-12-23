@@ -11,6 +11,7 @@ mod migration;
 mod recovery;
 mod references;
 mod rows;
+mod subscriptions;
 
 pub struct Store(Mutex<Connection>);
 
@@ -40,6 +41,11 @@ impl Store {
                 files
                     .apply(command)
                     .map_err(|_| "cannot install backup files")?;
+            }
+            if command["op"] == "saveSubscription" && !command["staged"].is_null() {
+                files
+                    .install_subscription(command)
+                    .map_err(|_| "cannot install subscription")?;
             }
             tx.commit().map_err(|_| "cannot commit local data")?;
             files.commit();

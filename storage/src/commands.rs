@@ -26,6 +26,7 @@ pub fn read(db: &Connection, args: &Value) -> Result<Value> {
     let table = args["table"].as_str().unwrap_or_default();
     match text(args, "op")? {
         "revision" => Ok(revision(db)?.into()),
+        "draftSubscription" => crate::subscriptions::draft(db, args),
         "preview" => crate::recovery::preview(db, args),
         "query" => rows::query(
             db,
@@ -100,6 +101,7 @@ pub fn write(db: &Connection, args: &Value) -> Result<Value> {
     let before = db.total_changes();
     let mut changes = Value::Null;
     match text(args, "op")? {
+        "saveSubscription" => return crate::subscriptions::commit(db, args),
         "save" => {
             if args["followReferences"] == true {
                 changes = references::follow_edit(db, table, items()?)?

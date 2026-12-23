@@ -117,6 +117,30 @@ impl Replacements {
         {
             return Err(invalid());
         }
+        self.install(&source, home, name, importing)
+    }
+
+    pub fn install_subscription(&mut self, args: &Value) -> io::Result<()> {
+        let id = args["profile"]["id"].as_i64().ok_or_else(invalid)?;
+        let source = path(args, "staged")?;
+        if !fs::symlink_metadata(source)?.is_file() {
+            return Err(invalid());
+        }
+        self.install(
+            source,
+            &path(args, "home")?.canonicalize()?,
+            &format!("profiles/{id}.yaml"),
+            args["previous"].is_null(),
+        )
+    }
+
+    fn install(
+        &mut self,
+        source: &Path,
+        home: &Path,
+        name: &str,
+        importing: bool,
+    ) -> io::Result<()> {
         let dest = home.join(name);
         let parent = dest.parent().ok_or_else(invalid)?;
         fs::create_dir_all(parent)?;

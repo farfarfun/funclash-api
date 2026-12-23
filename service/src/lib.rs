@@ -269,6 +269,12 @@ impl Service {
             ensure!(!label.is_empty() && label.len() <= 256, "invalid label");
             let settings: profiles::Settings = serde_json::from_value(args["settings"].clone())?;
             let old = self.state.lock().await.data.get(id)?.clone();
+            if let Some(expected) = args.get("expected") {
+                let snapshot = old.summary();
+                ensure!(expected["label"] == snapshot["label"]
+                    && expected["updated"] == snapshot["updated"]
+                    && ["autoUpdate","intervalMinutes","airportUrl"].iter().all(|key| expected[*key] == snapshot["settings"][*key]), "stale edit");
+            }
             let source = args["url"]
                 .as_str()
                 .filter(|url| !url.is_empty())
@@ -341,7 +347,9 @@ impl Service {
                 if scheduled.is_some() && (!previous.due(now()) || !previous.same_routing(&revision)) {
                     return Ok(json!(false));
                 }
-                ensure!(previous.same_routing(&revision), "stale update");
+                ensure!(previous.same_routing(&revision) && previous.updated == revision.updated
+                    && previous.url == revision.url && previous.settings == revision.settings
+                    && previous.label == revision.label, "stale update");
                 profile.settings = previous.settings.clone();
                 profile.label = previous.label.clone();
                 profile.retain_edits(previous);
