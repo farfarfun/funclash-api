@@ -12,7 +12,7 @@ pub fn match_target(line: &str) -> Option<&str> {
     Some(trim(parts.next()?)).filter(|s| !s.is_empty())
 }
 
-pub fn placeholder_range(line: &str) -> Option<std::ops::Range<usize>> {
+pub(crate) fn policy_field(line: &str) -> Option<(&str, usize)> {
     let (kind, rest) = line.split_once(',')?;
     let policy = match trim(kind).to_ascii_uppercase().as_str() {
         "SUB-RULE" => return None,
@@ -22,8 +22,11 @@ pub fn placeholder_range(line: &str) -> Option<std::ops::Range<usize>> {
         }
         _ => rest.split_once(',')?.1,
     };
-    let field = policy.split(',').next()?;
-    let start = line.len() - policy.len();
+    Some((policy.split(',').next()?, line.len() - policy.len()))
+}
+
+pub fn placeholder_range(line: &str) -> Option<std::ops::Range<usize>> {
+    let (field, start) = policy_field(line)?;
     trim(field)
         .eq_ignore_ascii_case("MATCH")
         .then_some(start..start + field.len())

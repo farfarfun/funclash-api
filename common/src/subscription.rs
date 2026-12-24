@@ -2,7 +2,7 @@ use crate::routing::{normalize_proxy, read_mapping};
 use anyhow::{Context, Result};
 use serde_json::{Map, Value, json};
 
-pub use funclash_profile::quota;
+pub use funclash_profile::{quota, validate_fields, validate_policy};
 
 pub fn decode(
     text: &str,

@@ -15,7 +15,7 @@ pub use import::{plan_import, resolve};
 pub use order::{group_hidden, MAX_CONCURRENT};
 pub(crate) use order::{group_order, selection};
 pub use rules::{checked_rule, prepend_rules, stored_rule};
-pub(crate) use rules::{edit, render};
+pub(crate) use rules::{edit, policy_field, render};
 pub use subscription::{convert_share_links, convert_subscription, quota};
 
 pub fn allocate_names(names: Vec<String>, reserved: Vec<String>) -> Vec<String> {

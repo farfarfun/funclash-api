@@ -300,17 +300,15 @@ pub(crate) fn plan(input: &Value) -> Option<Value> {
             "controller": input["safe"]!=true && input["hasSecret"]==true
         }),
         "apply" => {
-            if input["failed"] == true {
+            if input["failed"] == true || input["profile"].is_null() {
                 json!("reject")
             } else if input["profile"] == input["applied"]
                 && input["digest"] == input["previous"]
                 && input["force"] != true
             {
                 json!("skip")
-            } else if !input["profile"].is_null() {
-                json!("stage")
             } else {
-                json!("write")
+                json!("stage")
             }
         }
         "live" => return project(input, true),
@@ -457,6 +455,7 @@ mod tests {
 
     #[test]
     fn invalid_reloads_preserve_the_running_profile() {
+        assert_eq!(plan(&json!({"action":"apply","force":true})).unwrap(), "reject");
         let mut input = json!({"action":"apply","profile":2,"applied":2,"failed":true});
         assert_eq!(plan(&input).unwrap(), "reject");
         input["failed"] = false.into();

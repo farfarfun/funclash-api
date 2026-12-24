@@ -152,6 +152,74 @@ pub fn validate_fields(map: &Map<String, Value>) -> Result<(), String> {
     Err(errors.lines.join("\n"))
 }
 
+pub fn validate_policy(map: &Map<String, Value>) -> Result<(), String> {
+    let mut names = std::collections::HashSet::from([
+        "DIRECT",
+        "REJECT",
+        "REJECT-DROP",
+        "PASS",
+        "PASS-RULE",
+        "COMPATIBLE",
+    ]);
+    for key in ["proxies", "proxy-groups"] {
+        for (i, row) in map
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let Some(name) = row["name"].as_str() else {
+                return Err(format!("{key}[{i}].name: missing name"));
+            };
+            if name.trim() != name || name.is_empty() || name.contains(',') || !names.insert(name) {
+                return Err(format!(
+                    "{key}[{i}].name: invalid, duplicate or reserved name"
+                ));
+            }
+        }
+    }
+    names.insert("GLOBAL");
+    let branches = map.get("sub-rules").and_then(Value::as_object);
+    let check = |lines: &Value, path: &str| -> Result<(), String> {
+        let lines = lines
+            .as_array()
+            .ok_or_else(|| format!("{path}: expected list"))?;
+        for (index, line) in lines.iter().enumerate() {
+            let line = line.as_str().unwrap_or_default();
+            let valid = if line
+                .split(',')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("SUB-RULE")
+            {
+                line.rsplit_once(',').is_some_and(|(_, name)| {
+                    branches.is_some_and(|items| items.contains_key(name.trim()))
+                })
+            } else {
+                crate::profile::policy_field(line)
+                    .is_some_and(|(target, _)| names.contains(target.trim()))
+            };
+            if !valid {
+                return Err(format!("{path}[{index}]: missing or unknown rule target"));
+            }
+        }
+        Ok(())
+    };
+    if let Some(rules) = map.get("rules").filter(|v| !v.is_null()) {
+        check(rules, "rules")?;
+    }
+    for (i, lines) in branches
+        .into_iter()
+        .flat_map(|items| items.values())
+        .enumerate()
+    {
+        check(lines, &format!("sub-rules[{i}]"))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

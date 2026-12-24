@@ -624,6 +624,8 @@ fn assemble(mut req: Request, trace: Option<&mut Fields>) -> Result<Value, Strin
         rules = json!(req.rules);
     }
     raw.insert("rules".into(), rules);
+    crate::validate_fields(&raw)?;
+    crate::validate_policy(&raw)?;
     Ok(Value::Object(raw))
 }
 
@@ -713,6 +715,24 @@ mod tests {
             .unwrap_err(),
             "profile script failed"
         );
+    }
+
+    #[test]
+    fn targets_are_checked_after_rules_and_group_overrides() {
+        let mut raw = json!({
+            "proxy-groups":[{"name":"Work","type":"select","proxies":["DIRECT"]}],
+            "rules":["DOMAIN-REGEX,^a{1,3}$,Work","SUB-RULE,(NETWORK,TCP),nested","MATCH,REJECT"],
+            "sub-rules":{"nested":["IP-CIDR,10.0.0.0/8,Work,src,no-resolve"]}
+        });
+        let check = |v: &Value| crate::validate_policy(v.as_object().unwrap());
+        check(&raw).unwrap();
+        raw["sub-rules"]["nested"][0] = "MATCH,private-target".into();
+        assert_eq!(
+            check(&raw).unwrap_err(),
+            "sub-rules[0][0]: missing or unknown rule target"
+        );
+        raw["proxy-groups"] = json!([]);
+        assert!(check(&raw).unwrap_err().starts_with("rules[0]"));
     }
 
     #[test]

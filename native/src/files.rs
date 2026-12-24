@@ -174,7 +174,13 @@ pub fn invoke(method: &str, a: &Value) -> Result<Value> {
     Ok(match method {
         "getConfig" => read_config(Path::new(string(a)?))?,
         "validateConfig" => {
-            read_config(Path::new(string(a)?))?;
+            let path = if a.is_object() { &a["path"] } else { a };
+            let data = read_config(Path::new(string(path)?))?;
+            if a["syntaxOnly"] != true {
+                let map = data.as_object().context("expected mapping")?;
+                funclash_common::subscription::validate_fields(map).map_err(anyhow::Error::msg)?;
+                funclash_common::subscription::validate_policy(map).map_err(anyhow::Error::msg)?;
+            }
             json!("")
         }
         "decryptConfig" => {
@@ -428,6 +434,19 @@ mod tests {
             config["sub-rules"]["branch"],
             json!(["DOMAIN,xn--fsqu00a.test,选择", "DOMAIN-KEYWORD,例子,DIRECT"])
         );
+    }
+
+    #[test]
+    fn only_pre_script_input_can_defer_validation() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        for input in ["rules: false", "rules: ['MATCH,private-target']"] {
+            fs::write(file.path(), input)?;
+            assert!(invoke("validateConfig", &json!(file.path())).is_err());
+            assert_eq!(invoke("validateConfig", &json!({"path":file.path(), "syntaxOnly":true}))?, "");
+        }
+        fs::write(file.path(), "rules: ['MATCH,DIRECT']")?;
+        assert_eq!(invoke("validateConfig", &json!(file.path()))?, "");
+        Ok(())
     }
 
     #[test]

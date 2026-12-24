@@ -18,7 +18,7 @@ pub mod updates;
 pub use activity::LogSummary;
 pub use profile::quota;
 pub use runtime::{merge_dns, prepare_profile, PreparedProfile};
-pub use validation::validate_fields;
+pub use validation::{validate_fields, validate_policy};
 pub use yaml::{read_mapping, read_mapping_detailed};
 #[cfg(feature = "script")]
 pub mod script;
