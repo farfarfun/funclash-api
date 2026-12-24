@@ -3,7 +3,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 type Range = (u128, u128);
 
-fn parse(text: &str) -> Option<(u32, Range)> {
+pub(crate) fn parse(text: &str) -> Option<(u32, Range)> {
     let (ip, len) = text.split_once('/')?;
     let (ip, bits) = match ip.trim().parse::<IpAddr>().ok()? {
         IpAddr::V4(ip) => (u32::from(ip) as u128, 32u32),

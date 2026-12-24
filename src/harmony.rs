@@ -21,7 +21,8 @@ unsafe extern "C" fn funclash_settings(
     let response = settings::command(Path::new(path), api, args).unwrap_or_else(|error| {
         let message = error.to_string();
         let code = match message.as_str() {
-            "invalid_port" | "invalid_mtu" | "invalid_network" | "invalid_bundle"
+            "invalid_vpn_address" | "vpn_fake_overlap" | "vpn_route_overlap"
+            | "invalid_port" | "invalid_mtu" | "invalid_network" | "invalid_bundle"
             | "too_many_apps" | "empty_allow" | "port_in_use" | "no_port" => message.as_str(),
             _ => "settings_error",
         };

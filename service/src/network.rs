@@ -8,6 +8,8 @@ pub struct Network {
     pub mtu: u16,
     pub ipv6: bool,
     pub dns_hijack: bool,
+    #[serde(default)]
+    pub addresses: funclash_profile::vpn::Addresses,
 }
 
 impl Default for Network {
@@ -17,6 +19,7 @@ impl Default for Network {
             mtu: 1400,
             ipv6: true,
             dns_hijack: true,
+            addresses: Default::default(),
         }
     }
 }
@@ -25,14 +28,23 @@ impl Network {
     pub fn validate(&self) -> Result<()> {
         ensure!(self.port >= 1024, "invalid_port");
         ensure!((1280..=9000).contains(&self.mtu), "invalid_mtu");
-        Ok(())
+        self.addresses
+            .validate(self.ipv6, &Value::Null, &Value::Null)
+            .map_err(anyhow::Error::msg)
     }
 
     pub(crate) fn apply(&self, config: &mut Value) -> Result<()> {
+        self.addresses
+            .validate(
+                self.ipv6,
+                &config["dns"],
+                &config["tun"]["route-exclude-address"],
+            )
+            .map_err(anyhow::Error::msg)?;
         let targets = match (self.dns_hijack, self.ipv6) {
-            (false, _) => vec!["198.18.0.2:53"],
-            (true, false) => vec!["0.0.0.0:53"],
-            (true, true) => vec!["0.0.0.0:53", "[::]:53"],
+            (false, _) => self.addresses.targets(self.ipv6),
+            (true, false) => vec!["0.0.0.0:53".into()],
+            (true, true) => vec!["0.0.0.0:53".into(), "[::]:53".into()],
         };
         config["tun"] = json!({"enable":true,"stack":"mips","mtu":self.mtu,
             "auto-route":false,"auto-detect-interface":false,"dns-hijack":targets});
@@ -73,7 +85,7 @@ fn vpn_dns_scope_tracks_interface() -> Result<()> {
                     "198.18.0.2:53"
                 }
             );
-            assert_eq!(!dns[1].is_null(), ipv6 && dns_hijack);
+            assert_eq!(!dns[1].is_null(), ipv6);
             Engine::from_yaml(&config.to_string())?;
         }
     }

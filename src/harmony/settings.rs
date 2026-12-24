@@ -76,8 +76,10 @@ impl Policy {
     }
 
     fn plan(&self, network: Network) -> Value {
+        let pair = network.addresses;
+        let mut servers = vec![pair.dns4.to_string()];
         let mut addresses =
-            vec![json!({"address":{"address":"198.18.0.1","family":1},"prefixLength":30})];
+            vec![json!({"address":{"address":pair.ipv4,"family":1},"prefixLength":30})];
         let route = |ip: &str, family: u8| {
             let addr = json!({"address":ip,"family":family});
             json!({"interface":"vpn-tun","destination":{"address":addr,"prefixLength":0},
@@ -86,11 +88,12 @@ impl Policy {
         let mut routes = vec![route("0.0.0.0", 1)];
         if network.ipv6 {
             addresses.push(
-                json!({"address":{"address":"fdfe:dcba:9876::1","family":2},"prefixLength":126}),
+                json!({"address":{"address":pair.ipv6,"family":2},"prefixLength":126}),
             );
+            servers.push(pair.dns6.to_string());
             routes.push(route("::", 2));
         }
-        let mut vpn = json!({"addresses":addresses,"routes":routes,"dnsAddresses":["198.18.0.2"],
+        let mut vpn = json!({"addresses":addresses,"routes":routes,"dnsAddresses":servers,
             "mtu":network.mtu,"isIPv4Accepted":true,"isIPv6Accepted":network.ipv6,"isBlocking":false});
         if self.mode == "only" {
             vpn["trustedApplications"] = json!(self.allow.lines().collect::<Vec<_>>());
@@ -203,6 +206,7 @@ pub(super) fn command(dir: &Path, api: i32, args: Value) -> Result<Value> {
         }
         "plan" => Ok(Policy::load(dir, limit)?.plan(network(dir)?)),
         "network" => Ok(json!(network(dir)?)),
+        "defaultAddresses" => Ok(json!(Network::default().addresses)),
         "checkPort" | "nextPort" => {
             let port: u16 = serde_json::from_value(args["port"].clone()).context("invalid_port")?;
             ensure!(port >= 1024, "invalid_port");
@@ -216,6 +220,10 @@ pub(super) fn command(dir: &Path, api: i32, args: Value) -> Result<Value> {
             Ok(json!({"port":next,"available":true}))
         }
         "saveNetwork" => {
+            if let Some(addresses) = args["network"].get("addresses") {
+                serde_json::from_value::<funclash_common::vpn::Addresses>(addresses.clone())
+                    .context("invalid_vpn_address")?;
+            }
             let config: Network =
                 serde_json::from_value(args["network"].clone()).context("invalid_network")?;
             config.validate()?;
@@ -315,10 +323,17 @@ mod tests {
             ..Default::default()
         };
         let set = |n: Network| command(dir, 23, json!({"action":"saveNetwork","network":n}));
+        net.addresses.ipv4 = "10.233.0.1".parse()?;
+        net.addresses.dns4 = "10.233.0.2".parse()?;
         set(net)?;
+        net.addresses.dns4 = "10.233.1.2".parse()?;
+        assert!(set(net).is_err());
+        net.addresses.dns4 = "10.233.0.2".parse()?;
         net.mtu = 64;
         assert!(set(net).is_err());
         let plan = command(dir, 23, json!({"action":"plan"}))?;
+        assert_eq!(plan["vpn"]["addresses"][0]["address"]["address"], "10.233.0.1");
+        assert_eq!(plan["vpn"]["dnsAddresses"], json!(["10.233.0.2"]));
         assert_eq!(plan["vpn"]["mtu"], 1300);
         assert_eq!(plan["network"]["mtu"], plan["vpn"]["mtu"]);
         assert_eq!(plan["vpn"]["routes"].as_array().unwrap().len(), 1);

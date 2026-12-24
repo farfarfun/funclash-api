@@ -25,6 +25,7 @@ pub mod script;
 #[cfg(target_arch = "wasm32")]
 mod wasm;
 mod validation;
+pub mod vpn;
 mod yaml;
 
 pub fn process_request(request: &str) -> Option<String> {
@@ -37,6 +38,7 @@ pub fn process_request(request: &str) -> Option<String> {
         "label" => Some(indexing::label(&request)?.to_string()),
         "links" => Some(profile::links::edit(&request)?.to_string()),
         "panel" => Some(panel::plan(&request)?.to_string()),
+        "vpnAddresses" => Some(vpn::plan(&request).to_string()),
         "cidr" => Some(cidr::subtract(&request).to_string()),
         "release" => Some(release::plan(&request).to_string()),
         "quota" => Some(quota(request["header"].as_str()?).to_string()),

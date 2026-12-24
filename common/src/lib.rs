@@ -6,3 +6,4 @@ pub mod rpc;
 pub mod probe;
 pub mod subscription;
 pub mod traffic;
+pub use funclash_profile::vpn;

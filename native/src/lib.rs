@@ -272,7 +272,7 @@ impl Core {
     ) -> Result<()> {
         let mut effective = config.clone();
         #[cfg(target_os = "android")]
-        android::configure(&mut effective, s.vpn.as_ref());
+        android::configure(&mut effective, s.vpn.as_ref())?;
         files::normalize(&mut effective)?;
         let uses_system_dns = files::replace_system_dns(&mut effective, &s.system_dns);
         if cfg!(target_os = "linux") && s.panel_port != 0 && effective["tun"]["enable"] == true {
