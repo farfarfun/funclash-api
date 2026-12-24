@@ -609,6 +609,14 @@ impl Core {
                     },
                 ).await;
             }
+            "networkReview" if a["action"] == "state" => {
+                let running = s.running.is_some();
+                #[cfg(target_os = "android")]
+                let tun = running && s.vpn.is_some();
+                #[cfg(not(target_os = "android"))]
+                let tun = running && s.config["tun"]["enable"] == true;
+                return probes::network_state(&s.config, running, tun, a);
+            }
             "networkReview" => {
                 let engine = s.engine()?.clone();
                 let stamp = s.stamp();

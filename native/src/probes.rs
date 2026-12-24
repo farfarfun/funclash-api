@@ -206,6 +206,84 @@ fn diagnostic(result: &Value) -> Value {
     }
 }
 
+fn dns_loop(dns: &Value) -> bool {
+    use std::net::{IpAddr, SocketAddr};
+    if dns["enable"] == false {
+        return false;
+    }
+    let Some(listen) = dns["listen"]
+        .as_str()
+        .and_then(|v| v.parse::<SocketAddr>().ok())
+    else {
+        return false;
+    };
+    [
+        "nameserver",
+        "fallback",
+        "direct-nameserver",
+        "proxy-server-nameserver",
+    ]
+    .iter()
+    .flat_map(|key| dns[*key].as_array().into_iter().flatten())
+    .filter_map(Value::as_str)
+    .filter_map(|s| {
+        let addr = s
+            .strip_prefix("udp://")
+            .or_else(|| s.strip_prefix("tcp://"))
+            .unwrap_or(s);
+        addr.parse::<SocketAddr>().ok().or_else(|| {
+            addr.parse::<IpAddr>()
+                .ok()
+                .map(|ip| SocketAddr::new(ip, 53))
+        })
+    })
+    .any(|addr| {
+        addr.port() == listen.port()
+            && (addr.ip() == listen.ip()
+                || (listen.ip().is_unspecified()
+                    && addr.ip().is_loopback()
+                    && listen.is_ipv4() == addr.is_ipv4()))
+    })
+}
+
+pub(super) fn network_state(
+    config: &Value,
+    running: bool,
+    tun: bool,
+    args: &Value,
+) -> Result<Value> {
+    use std::net::{Ipv4Addr, TcpListener, UdpSocket};
+    let port = args["port"]
+        .as_u64()
+        .and_then(|n| u16::try_from(n).ok())
+        .filter(|n| *n > 0)
+        .context("invalid_arguments")?;
+    let bound = running.then(|| config["mixed-port"].as_u64()).flatten();
+    let busy = if bound == Some(port.into()) {
+        false
+    } else {
+        let addr = (Ipv4Addr::LOCALHOST, port);
+        let occupied = |err: std::io::Error| err.kind() == std::io::ErrorKind::AddrInUse;
+        TcpListener::bind(addr).is_err_and(occupied) || UdpSocket::bind(addr).is_err_and(occupied)
+    };
+    let overlap = if args["vpn"] == true {
+        let addresses =
+            serde_json::from_value::<funclash_common::vpn::Addresses>(args["addresses"].clone());
+        match addresses {
+            Ok(addresses) => addresses
+                .validate(args["dual"] == true, &config["dns"], &args["exclude"])
+                .err(),
+            Err(_) => Some("invalid_vpn_address"),
+        }
+    } else {
+        None
+    };
+    Ok(json!({
+        "port":bound, "running":running, "tun":tun, "portBusy":busy, "addressError":overlap,
+        "dnsLoop":dns_loop(&config["dns"]), "redirect":tun && config["tun"]["auto-redirect"] == true
+    }))
+}
+
 pub(super) async fn review(engine: &Engine) -> Value {
     let check = |name: &'static str| async move {
         let args = json!({"proxy-name":name, "timeout":8000});
@@ -333,6 +411,30 @@ mod tests {
         ] {
             assert!(outbound_info(invalid, true).is_none());
         }
+    }
+
+    #[test]
+    fn network_review_distinguishes_own_listener_from_conflicts_without_exposing_config()
+    -> Result<()> {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        let port = listener.local_addr()?.port();
+        let config = json!({"mixed-port":port, "secret":"private", "dns":{
+            "listen":"0.0.0.0:53", "nameserver":["udp://127.0.0.1:53"], "fake-ip-range":"10.0.0.1/16"
+        }});
+        let args =
+            json!({"port":port, "vpn":true, "addresses":{"ipv4":"10.0.0.1","dns4":"10.0.0.2"}});
+        let stopped = network_state(&config, false, false, &args)?;
+        assert_eq!(stopped["portBusy"], true);
+        assert_eq!(stopped["addressError"], "vpn_fake_overlap");
+        assert_eq!(stopped["dnsLoop"], true);
+        assert!(!stopped.to_string().contains("private"));
+        let active = network_state(&config, true, true, &args)?;
+        assert_eq!(active["portBusy"], false);
+        assert_eq!(active["port"], port);
+        assert!(!dns_loop(
+            &json!({"listen":"127.0.0.1:1053","nameserver":["127.0.0.1"]})
+        ));
+        Ok(())
     }
 
     #[test]

@@ -214,6 +214,9 @@ pub fn invoke(method: &str, a: &Value) -> Result<Value> {
         ),
         "convertProxies" => {
             let text = fs::read_to_string(string(a)?)?;
+            if routing::read_mapping(&text).is_ok() {
+                return Ok(json!([]));
+            }
             funclash_common::subscription::decode(&text, Engine::subscription)?.0
         }
         "decodeShareLinks" => json!(
@@ -444,6 +447,9 @@ mod tests {
             assert!(invoke("validateConfig", &json!(file.path())).is_err());
             assert_eq!(invoke("validateConfig", &json!({"path":file.path(), "syntaxOnly":true}))?, "");
         }
+        fs::write(file.path(), "proxies: [{name: p, type: direct}]\nrules: ['MATCH,missing']")?;
+        assert!(invoke("validateConfig", &json!(file.path())).is_err());
+        assert_eq!(invoke("convertProxies", &json!(file.path()))?, json!([]));
         fs::write(file.path(), "rules: ['MATCH,DIRECT']")?;
         assert_eq!(invoke("validateConfig", &json!(file.path()))?, "");
         Ok(())
