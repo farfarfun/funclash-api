@@ -520,7 +520,8 @@ impl Core {
                 let (name, member) = (string(&a["group-name"])?, string(&a["proxy-name"])?);
                 let engine = s.engine()?;
                 let before = engine.selected(name);
-                let result = if engine.smart_status(name).is_some() {
+                let temporary = engine.smart_status(name).is_some();
+                let result = if temporary {
                     engine.pin_smart(name, member)
                 } else if member.is_empty() {
                     engine.clear_selection(name)
@@ -537,7 +538,7 @@ impl Core {
                 }
                 s.update_route(&self.tx, false);
                 return Ok(
-                    json!({"changed":changed,"message":result.err().map(|e|e.to_string()).unwrap_or_default()}),
+                    json!({"changed":changed,"temporary":temporary,"message":result.err().map(|e|e.to_string()).unwrap_or_default()}),
                 );
             }
             "getExternalProviders" if s.engine.is_none() => return Ok(json!([])),
