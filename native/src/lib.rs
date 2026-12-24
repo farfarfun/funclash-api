@@ -22,11 +22,17 @@ mod activity;
 mod files;
 mod offline;
 mod probes;
+#[cfg(target_os = "linux")]
+mod tailnet;
 use funclash_common::{probe, routing, rpc::{Channel, string}, traffic};
 
 #[derive(Default)]
 struct State {
     home: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    tailnet: Option<tailnet::Session>,
+    #[cfg(target_os = "linux")]
+    tailnet_revision: u64,
     config: Value,
     engine: Option<Engine>,
     ranker: funclash_common::connections::Ranker,
@@ -274,6 +280,18 @@ impl Core {
         selected: &Value,
         staged: bool,
     ) -> Result<()> {
+        let profile = s.profile_id;
+        self.apply_for(s, config, selected, staged, profile).await
+    }
+
+    async fn apply_for(
+        &self,
+        s: &mut State,
+        config: Value,
+        selected: &Value,
+        staged: bool,
+        profile: Option<i64>,
+    ) -> Result<()> {
         let mut effective = config.clone();
         #[cfg(target_os = "android")]
         android::configure(&mut effective, s.vpn.as_ref())?;
@@ -313,6 +331,11 @@ impl Core {
             }
         })
         .await??;
+        #[cfg(target_os = "linux")]
+        if let Some(session) = &s.tailnet && profile == s.profile_id {
+            ensure!(!tailnet::conflicts(&config), "Disconnect Tailscale before changing network settings");
+            engine.set_tailnet_socket(Some(session.socket.clone()));
+        }
         engine.prepare().await?;
         routing::restore(selected, |group, member| engine.select(group, member));
         let subscriptions = if let Some(running) = &mut s.running {
@@ -349,6 +372,9 @@ impl Core {
         s.activity = Some(funclash_common::activity::Activity::new(
             engine.subscribe_connections(), engine.subscribe_dns(),
         ));
+        #[cfg(target_os = "linux")]
+        if profile != s.profile_id { s.stop_tailnet(); }
+        s.profile_id = profile;
         s.engine = Some(engine);
         s.config = config;
         s.uses_system_dns = uses_system_dns;
@@ -372,6 +398,8 @@ impl Core {
         ) {
             return files::invoke(method, a);
         }
+        #[cfg(target_os = "linux")]
+        if method == "tailnet" { return self.tailnet(seq, a).await; }
         if method == "tryRules" {
             let state = self.state.lock().await;
             let (current, picks) = (state.config.clone(), state.picks.clone());
@@ -445,12 +473,14 @@ impl Core {
                 });
                 let result = async {
                     let config = files::read_config(&path)?;
-                    self.apply(&mut s, config, &a["selected-map"], staged).await
+                    self.apply_for(&mut s, config, &a["selected-map"], staged, a["profile-id"].as_i64()).await
                 }
                 .await;
                 if !staged && result.is_err() {
                     s.tasks.abort_all();
                     s.observers.abort_all();
+                    #[cfg(target_os = "linux")]
+                    s.stop_tailnet();
                     #[cfg(target_os = "android")]
                     {
                         s.vpn = None;
@@ -464,7 +494,6 @@ impl Core {
                     s.update_route(&self.tx, true);
                 }
                 result?;
-                s.profile_id = a["profile-id"].as_i64();
                 s.test_url = a["test-url"].as_str().unwrap_or_default().to_owned();
                 return Ok(json!(""));
             }
@@ -496,6 +525,8 @@ impl Core {
                 }
             }
             "stopListener" => {
+                #[cfg(target_os = "linux")]
+                s.stop_tailnet();
                 s.usage.flush();
                 s.start_pending = false;
                 s.running = None;

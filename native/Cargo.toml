@@ -18,5 +18,5 @@ memory-stats = "1"
 serde_json = { version = "1", features = ["preserve_order"] }
 serde-saphyr = { version = "3", default-features = false, features = ["deserialize", "serialize"] }
 tempfile = "3"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "process"] }
 url = "2"
