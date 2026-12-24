@@ -300,15 +300,14 @@ pub(crate) fn plan(input: &Value) -> Option<Value> {
             "controller": input["safe"]!=true && input["hasSecret"]==true
         }),
         "apply" => {
-            let staged = !input["profile"].is_null() && input["profile"] == input["applied"];
-            if input["failed"] == true && staged {
+            if input["failed"] == true {
                 json!("reject")
-            } else if input["failed"] != true
+            } else if input["profile"] == input["applied"]
                 && input["digest"] == input["previous"]
                 && input["force"] != true
             {
                 json!("skip")
-            } else if staged {
+            } else if !input["profile"].is_null() {
                 json!("stage")
             } else {
                 json!("write")
@@ -468,6 +467,10 @@ mod tests {
         input["force"] = true.into();
         assert_eq!(plan(&input).unwrap(), "stage");
         input["profile"] = 3.into();
-        assert_eq!(plan(&input).unwrap(), "write");
+        assert_eq!(plan(&input).unwrap(), "stage");
+        input["failed"] = true.into();
+        assert_eq!(plan(&input).unwrap(), "reject");
+        input["applied"] = Value::Null;
+        assert_eq!(plan(&input).unwrap(), "reject");
     }
 }

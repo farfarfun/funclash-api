@@ -22,6 +22,9 @@ struct Request {
     profiles_path: PathBuf,
     profile_id: i64,
     raw: Fields,
+    script: Option<String>,
+    #[serde(default)]
+    subscription: bool,
     patch: Fields,
     overrides: Value,
     keep_empty_dns: bool,
@@ -318,9 +321,42 @@ fn safe_mode(raw: &mut Fields) {
     }
 }
 
-pub fn prepare(request: &str) -> Result<Value, &'static str> {
+#[cfg(feature = "script")]
+fn transform(raw: Fields, script: &str) -> Result<Fields, String> {
+    let mut input = raw;
+    if input.get("proxy-providers").is_none_or(Value::is_null) {
+        input.insert("proxy-providers".into(), json!({}));
+    }
+    let output = crate::script::evaluate(script, &Value::Object(input).to_string())
+        .map_err(|_| "profile script failed")?;
+    serde_json::from_str(&output).map_err(|_| "invalid profile script result".into())
+}
+
+#[cfg(not(feature = "script"))]
+fn transform(_: Fields, _: &str) -> Result<Fields, String> {
+    Err("script execution unavailable".into())
+}
+
+fn source(raw: Fields, script: Option<&str>, subscription: bool) -> Result<Fields, String> {
+    let script = script.filter(|s| !s.is_empty());
+    let mut raw = match script {
+        Some(code) => transform(raw, code)?,
+        None => raw,
+    };
+    crate::validate_fields(&raw)?;
+    if subscription || script.is_some() {
+        safe_mode(&mut raw);
+        raw.remove("bind-address");
+        raw.remove("lan-allowed-ips");
+        raw.remove("lan-disallowed-ips");
+        section(&mut raw, "dns").remove("listen-routing-mark");
+    }
+    Ok(raw)
+}
+
+pub fn prepare(request: &str) -> Result<Value, String> {
     let req: Request = serde_json::from_str(request).map_err(|_| "invalid profile request")?;
-    let mut raw = req.raw;
+    let mut raw = source(req.raw, req.script.as_deref(), req.subscription)?;
     let patch = req.patch;
     controller(&mut raw, &patch, req.safe_mode)?;
     for key in [
@@ -436,19 +472,21 @@ pub fn prepare(request: &str) -> Result<Value, &'static str> {
             ),
         );
     }
+    let mut rules = raw.shift_remove("rules").unwrap_or_default();
     if req.rules.is_empty() {
-        let rules = raw.entry("rules").or_insert(Value::Null);
         if rules.is_null() {
-            *rules = json!([]);
+            rules = json!([]);
         }
-        let rules = rules.as_array_mut().ok_or("invalid rules")?;
-        if !rules.iter().all(Value::is_string) {
-            return Err("invalid rule");
-        }
-        prepend_rules(rules, &req.added_rules, req.match_target.as_deref(), false)?;
+        prepend_rules(
+            rules.as_array_mut().ok_or("invalid rules")?,
+            &req.added_rules,
+            req.match_target.as_deref(),
+            false,
+        )?;
     } else {
-        raw.insert("rules".into(), json!(req.rules));
+        rules = json!(req.rules);
     }
+    raw.insert("rules".into(), rules);
     Ok(Value::Object(raw))
 }
 
@@ -514,17 +552,43 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(feature = "script")]
+    #[test]
+    fn script_sees_source_and_cannot_publish_listeners_or_errors() {
+        let raw = json!({"listeners":[{"port":42}],"rules":false});
+        let script = r#"function main(c) {
+            if (c.listeners[0].port !== 42 || !c['proxy-providers']) throw Error('private');
+            c.rules = ['MATCH,DIRECT'];
+            c.listeners.push({port: 80});
+            c.dns = {listen: '0.0.0.0:53'};
+            return c;
+        }"#;
+        let result = source(raw.as_object().unwrap().clone(), Some(script), true).unwrap();
+        assert_eq!(result["listeners"], json!([]));
+        assert_eq!(result["dns"]["listen"], "");
+        assert_eq!(result["rules"][0], "MATCH,DIRECT");
+        assert_eq!(
+            source(
+                Fields::new(),
+                Some("function main(c){throw Error('private')}"),
+                false
+            )
+            .unwrap_err(),
+            "profile script failed"
+        );
+    }
+
     #[test]
     fn invalid_requests_do_not_expose_the_input() {
         assert_eq!(
             prepare(r#"{"raw":{"password":"private"}}"#),
-            Err("invalid profile request")
+            Err("invalid profile request".into())
         );
     }
 }
 
 pub fn prepare_profile(request: &str) -> Result<(PreparedProfile, String), String> {
-    let config = prepare(request).map_err(String::from)?;
+    let config = prepare(request)?;
     let yaml = crate::yaml::encode(&config);
     let digest = digest(&yaml);
     Ok((PreparedProfile { yaml }, digest))

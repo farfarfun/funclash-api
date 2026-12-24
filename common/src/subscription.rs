@@ -11,8 +11,10 @@ pub fn decode(
     let text = text.trim_start_matches('\u{feff}');
     let mut config = match read_mapping(text) {
         Ok(mapping) => mapping,
-        Err(_) => json!({"proxies":links(text)?}),
+        Err(yaml_error) => json!({"proxies":links(text).map_err(|_| yaml_error)?}),
     };
+    funclash_profile::validate_fields(config.as_object().context("expected mapping")?)
+        .map_err(anyhow::Error::msg)?;
     let mut nodes = config.as_object_mut().context("expected mapping")?
         .remove("proxies").unwrap_or_else(|| json!([]));
     for node in nodes.as_array_mut().context("invalid proxies")? {
@@ -24,6 +26,14 @@ pub fn decode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_subscription_reports_all_known_fields_without_secrets() {
+        let error = decode("dns: {enable: secret}\nrules: 12", |_| unreachable!()).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("dns.enable") && message.contains("rules"));
+        assert!(!message.contains("secret"));
+    }
 
     #[test]
     fn quota_uses_last_valid_value_and_portable_limits() {

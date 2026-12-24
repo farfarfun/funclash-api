@@ -17,11 +17,13 @@ pub mod updates;
 pub use activity::LogSummary;
 pub use profile::quota;
 pub use runtime::{merge_dns, prepare_profile, PreparedProfile};
-pub use yaml::read_mapping;
+pub use validation::validate_fields;
+pub use yaml::{read_mapping, read_mapping_detailed};
 #[cfg(feature = "script")]
 pub mod script;
 #[cfg(target_arch = "wasm32")]
 mod wasm;
+mod validation;
 mod yaml;
 
 pub fn process_request(request: &str) -> Option<String> {

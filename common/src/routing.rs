@@ -145,7 +145,7 @@ mod tests {
 }
 
 pub fn read_mapping(text: &str) -> Result<Value> {
-    funclash_profile::read_mapping(text).map_err(anyhow::Error::msg)
+    funclash_profile::read_mapping_detailed(text).map_err(anyhow::Error::msg)
 }
 
 #[derive(Default)]

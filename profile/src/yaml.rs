@@ -163,6 +163,13 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn diagnostics_keep_locations_but_not_yaml_snippets() {
+        let error = read_mapping_detailed("password: secret\nbad: [a, }").unwrap_err();
+        assert!(error.contains("line 2"));
+        assert!(!error.contains("secret"));
+    }
+
+    #[test]
     fn preserves_layout_for_preview_and_digest() {
         let data = json!({
             "proxies": [{"name":"01", "type":"ss", "port":443, "udp":true}],
@@ -189,12 +196,31 @@ mod tests {
 }
 
 pub fn read_mapping(text: &str) -> Result<serde_json::Value, &'static str> {
+    read_mapping_detailed(text).map_err(|e| {
+        if e == "expected a YAML mapping" {
+            "expected a YAML mapping"
+        } else {
+            "invalid YAML"
+        }
+    })
+}
+
+pub fn read_mapping_detailed(text: &str) -> Result<serde_json::Value, String> {
     let mut options = serde_saphyr::Options::default();
     options.with_snippet = false;
     let value: serde_json::Value =
-        serde_saphyr::from_str_with_options(text, options).map_err(|_| "invalid YAML")?;
+        serde_saphyr::from_str_with_options(text, options).map_err(|error| {
+            match error.location() {
+                Some(pos) => format!(
+                    "invalid YAML at line {}, column {}",
+                    pos.line(),
+                    pos.column()
+                ),
+                None => "invalid YAML".into(),
+            }
+        })?;
     if !value.is_object() {
-        return Err("expected a YAML mapping");
+        return Err("expected a YAML mapping".into());
     }
     Ok(value)
 }
