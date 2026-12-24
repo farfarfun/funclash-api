@@ -140,11 +140,15 @@ impl Refreshes {
             }
             let now = args["updated"].as_i64().ok_or(Error::InvalidQuery)?;
             let previous = row["lastUpdateDate"].as_i64().unwrap_or_default();
-            (
-                json!(now.max(previous.saturating_add(1))),
-                args["quota"].clone(),
-                snapshot(&file)?,
-            )
+            let updated = now.max(previous.saturating_add(1));
+            let mut quota = args["quota"].clone();
+            funclash_profile::updates::observe_quota(
+                &mut quota,
+                &row["subscriptionInfo"],
+                previous.max(0) as u64,
+                updated.max(0) as u64,
+            );
+            (json!(updated), quota, snapshot(&file)?)
         };
         if fs::metadata(staged).map_err(|_| Error::InvalidQuery)?.len() == 0 {
             return Err(Error::InvalidQuery);
@@ -219,6 +223,7 @@ mod tests {
         );
         let begin = json!({"op":"beginRefresh","id":4,"url":"https://x","key":""});
         let mut refresh = json!({"op":"commitRefresh","id":4,"staged":temp,"updated":123,"ticket":call(begin.clone()),"active":4,"apply":true});
+        refresh["quota"] = json!({"upload":50,"download":150,"total":1000,"expire":90000});
         let ticket = call(begin);
         assert_eq!(call(refresh.clone())["changes"], json!([]));
         refresh["ticket"] = ticket;
@@ -232,7 +237,12 @@ mod tests {
         fs::rename(&temp, root.join("missing")).unwrap();
         assert!(store.request(&refresh.to_string()).is_err());
         fs::rename(root.join("missing"), &temp).unwrap();
-        assert_eq!(call(refresh)["result"]["apply"], "reload");
+        let saved = call(refresh);
+        assert_eq!(saved["result"]["apply"], "reload");
+        assert_eq!(
+            saved["result"]["profile"]["subscriptionInfo"]["sample"]["at"],
+            123
+        );
         assert_eq!(fs::read(&path).unwrap(), b"new");
         fs::remove_file(&temp).unwrap();
         let mut rollback =

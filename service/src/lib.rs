@@ -386,6 +386,7 @@ impl Service {
                     && previous.label == revision.label, "stale update");
                 profile.settings = previous.settings.clone();
                 profile.label = previous.label.clone();
+                profile.observe_quota(previous);
                 profile.retain_edits(previous);
                 profile.updated = profile.updated.max(previous.updated.saturating_add(1));
                 previous.previous = None;

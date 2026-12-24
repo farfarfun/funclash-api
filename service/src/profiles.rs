@@ -101,6 +101,19 @@ impl Profile {
         json!({"canRollback":self.previous.is_some(), "id": self.id, "settings":self.settings, "label":self.label, "updated":self.updated, "quota":self.quota, "picks": self.picks, "hasProviders":!self.sources.is_empty()})
     }
 
+    pub fn observe_quota(&mut self, previous: &Self) {
+        if self.url == previous.url
+            && let Some(quota) = &mut self.quota
+        {
+            funclash_profile::updates::observe_quota(
+                quota,
+                previous.quota.as_ref().unwrap_or(&Value::Null),
+                previous.updated / 1000,
+                self.updated / 1000,
+            );
+        }
+    }
+
     pub fn retain_edits(&mut self, previous: &Self) {
         self.id = previous.id.clone();
         self.picks = previous.picks.clone();

@@ -39,6 +39,65 @@ pub fn due(enabled: bool, updated: Option<i64>, interval: i64, now: i64) -> bool
     enabled && updated.is_none_or(|at| now >= at.saturating_add(interval))
 }
 
+pub fn observe_quota(quota: &mut Value, earlier: &Value, previous_at: u64, now: u64) {
+    let Some(report) = quota.as_object_mut() else {
+        return;
+    };
+    report.remove("sample");
+    let total = quota["total"].as_u64().unwrap_or_default();
+    if total == 0 || quota["upload"].as_u64().is_none() || quota["download"].as_u64().is_none() {
+        return;
+    }
+    let usage = |q: &Value| {
+        q["upload"]
+            .as_u64()
+            .unwrap_or(0)
+            .saturating_add(q["download"].as_u64().unwrap_or(0))
+    };
+    let used = usage(quota);
+    let previous = usage(earlier);
+    let expires = quota["expire"].as_u64().unwrap_or_default();
+    let mut sample = json!({"at":now,"baseAt":now,"baseUsed":used});
+    let last = &earlier["sample"];
+    let base = last["baseAt"].as_u64().unwrap_or(previous_at);
+    let base_used = last["baseUsed"].as_u64().unwrap_or(previous);
+    let same = earlier["total"] == total
+        && earlier["expire"] == quota["expire"]
+        && expires > now
+        && ["upload", "download"].iter().all(|key| {
+            earlier[*key]
+                .as_u64()
+                .is_some_and(|n| quota[*key].as_u64().is_some_and(|v| v >= n))
+        })
+        && previous <= used
+        && base_used <= previous
+        && previous_at > 0
+        && base > 0
+        && base <= previous_at
+        && previous_at < now
+        && now - previous_at <= 3 * 86_400;
+    if same {
+        let (at, initial) = if now - base > 7 * 86_400 {
+            (previous_at, previous)
+        } else {
+            (base, base_used)
+        };
+        let span = now - at;
+        sample["baseAt"] = at.into();
+        sample["baseUsed"] = initial.into();
+        if span >= 3600 && used > initial && used < total {
+            let remaining =
+                u128::from(total - used) * u128::from(span) / u128::from(used - initial);
+            if remaining > 0 && remaining < u128::from(expires - now) {
+                let estimate = now + remaining as u64;
+                sample["estimate"] = estimate.into();
+                sample["until"] = estimate.min(now.saturating_add(3 * 86_400)).into();
+            }
+        }
+    }
+    quota["sample"] = sample;
+}
+
 pub(crate) fn plan(input: &Value) -> Option<String> {
     let answer = match input["action"].as_str()? {
         "notice" => {
@@ -89,6 +148,33 @@ pub fn apply(id: i64, active: Option<i64>, enabled: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forecast_requires_fresh_monotone_same_period_provider_reports() {
+        let old = json!({"total":1000,"upload":50,"download":50,"expire":90000});
+        let new = json!({"total":1000,"upload":50,"download":150,"expire":90000});
+        let sample = |mut current: Value, t| {
+            observe_quota(&mut current, &old, 1000, t);
+            current["sample"].clone()
+        };
+        assert_eq!(sample(new.clone(), 4600)["estimate"], 33400);
+        assert!(sample(new.clone(), 1100)["estimate"].is_null());
+        assert!(sample(old.clone(), 4600)["estimate"].is_null());
+        for key in ["total", "expire", "download", "upload"] {
+            let mut changed = new.clone();
+            changed[key] = 1.into();
+            assert!(sample(changed, 4600)["estimate"].is_null());
+        }
+        let mut partial = new.clone();
+        partial.as_object_mut().unwrap().remove("upload");
+        assert!(sample(partial, 4600).is_null());
+        let mut stale = new;
+        stale["expire"] = 9_000_000.into();
+        let mut before = old;
+        before["expire"] = stale["expire"].clone();
+        observe_quota(&mut stale, &before, 1000, 4 * 86_400);
+        assert!(stale["sample"]["estimate"].is_null());
+    }
 
     #[test]
     fn expiry_precedes_quota_and_schedules_the_next_change() {
