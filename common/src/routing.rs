@@ -162,7 +162,7 @@ impl ProxyCache {
         &self,
         generation: u64,
         args: &Value,
-        selected: impl Fn(&str) -> Option<String>,
+        selected: impl Fn(&str) -> Option<(String, Option<Value>)>,
     ) -> Option<Value> {
         if args["compact"] != true {
             return None;
@@ -173,11 +173,16 @@ impl ProxyCache {
             return None;
         }
         let mut picks = json!({});
+        let mut smart = Value::Null;
         for name in &topology.selectors {
-            picks[name] = selected(name)?.into();
+            let (member, status) = selected(name)?;
+            picks[name] = member.into();
+            if let Some(status) = status {
+                smart[name] = status;
+            }
         }
-        let selection = digest(&picks).ok()?;
-        Some(changes(args, &topology.revision, selection, picks))
+        let selection = selection_digest(&picks, &smart).ok()?;
+        Some(changes(args, &topology.revision, selection, picks, smart))
     }
 
     pub fn snapshot(&self, generation: u64, response: Value, args: &Value) -> Result<Value> {
@@ -198,11 +203,19 @@ fn digest(data: &Value) -> Result<String> {
     Ok(format!("{:x}", digest.finalize()))
 }
 
-fn changes(args: &Value, revision: &str, selection: String, picks: Value) -> Value {
+fn selection_digest(picks: &Value, smart: &Value) -> Result<String> {
+    if smart.is_null() { digest(picks) } else { digest(&json!([picks, smart])) }
+}
+
+fn changes(args: &Value, revision: &str, selection: String, picks: Value, smart: Value) -> Value {
     if args["selectionRevision"] == selection {
         json!({"revision":revision,"selectionRevision":selection,"unchanged":true})
     } else {
-        json!({"revision":revision,"selectionRevision":selection,"selections":picks})
+        let mut response = json!({"revision":revision,"selectionRevision":selection,"selections":picks});
+        if !smart.is_null() {
+            response["smart"] = smart;
+        }
+        response
     }
 }
 
@@ -215,8 +228,12 @@ fn compact(mut response: Value, args: &Value, remember: impl FnOnce(&str, &Value
         return Ok(response);
     }
     let mut picks = json!({});
+    let mut smart = Value::Null;
     for (name, node) in response["proxies"].as_object_mut().context("missing nodes")? {
         let fields = node.as_object_mut().context("invalid node")?;
+        if let Some(status) = fields.remove("smart") {
+            smart[name] = status;
+        }
         if let Some(now) = fields.remove("now") {
             picks[name] = now;
         }
@@ -225,13 +242,18 @@ fn compact(mut response: Value, args: &Value, remember: impl FnOnce(&str, &Value
         ));
     }
     let revision = digest(&response)?;
-    let selection = digest(&picks)?;
+    let selection = selection_digest(&picks, &smart)?;
     remember(&revision, &picks);
     if args["revision"] == revision {
-        return Ok(changes(args, &revision, selection, picks));
+        return Ok(changes(args, &revision, selection, picks, smart));
     }
     response["revision"] = revision.into();
     response["selectionRevision"] = selection.into();
+    if let Value::Object(groups) = smart {
+        for (name, status) in groups {
+            response["proxies"][name]["smart"] = status;
+        }
+    }
     for (name, now) in picks.as_object().unwrap() {
         response["proxies"][name]["now"] = now.clone();
     }
@@ -241,6 +263,19 @@ fn compact(mut response: Value, args: &Value, remember: impl FnOnce(&str, &Value
 #[cfg(test)]
 mod snapshot_tests {
     use super::*;
+
+    #[test]
+    fn smart_quality_updates_do_not_resend_node_lists() -> Result<()> {
+        let cache = ProxyCache::default();
+        let full = json!({"all":["A"],"proxies":{"A":{"name":"A","type":"Smart","smart":{"score":20},"now":"a","all":["a"]}}});
+        let first = cache.snapshot(1, full, &json!({"compact":true}))?;
+        let args = json!({"compact":true,"revision":first["revision"],"selectionRevision":first["selectionRevision"]});
+        let update = cache.delta(1, &args, |_| Some(("a".into(), Some(json!({"score":25}))))).unwrap();
+        assert_eq!(update["smart"]["A"]["score"],25);
+        assert!(update.get("proxies").is_none());
+        assert_eq!(first["proxies"]["A"]["smart"]["score"],20);
+        Ok(())
+    }
 
     #[test]
     fn large_selection_update_has_bounded_wire_size() -> Result<()> {
@@ -257,7 +292,7 @@ mod snapshot_tests {
             "selectionRevision":first["selectionRevision"]});
         let same = cache.delta(1, &request, |name| {
             assert_eq!(name, "A");
-            Some("node-0".into())
+            Some(("node-0".into(), None))
         }).unwrap();
         assert_eq!(same["unchanged"], true);
         assert!(cache.delta(2, &request, |_| unreachable!()).is_none());
@@ -265,7 +300,7 @@ mod snapshot_tests {
         full["proxies"]["A"]["now"] = "node-19999".into();
         let delta = snapshot(full, &json!({"compact":true, "revision":first["revision"]}))?;
         assert_eq!(delta["selections"]["A"], "node-19999");
-        assert_eq!(cache.delta(1, &request, |_| Some("node-19999".into())).unwrap(), delta);
+        assert_eq!(cache.delta(1, &request, |_| Some(("node-19999".into(), None))).unwrap(), delta);
         assert!(serde_json::to_vec(&first)?.len() > 1_000_000);
         let unchanged = snapshot(json!({"all":first["all"],"proxies":first["proxies"]}), &json!({
             "compact":true, "revision":first["revision"], "selectionRevision":first["selectionRevision"]

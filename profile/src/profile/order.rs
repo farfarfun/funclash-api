@@ -45,7 +45,7 @@ fn resolve<'a>(choices: &Targets<'a>) -> Targets<'a> {
 fn choose<'a>(group: &'a Value, saved: &'a Value, members: &[&str]) -> &'a str {
     let selected = text(saved);
     let now = text(&group["now"]);
-    let use_now = if matches!(text(&group["type"]), "URLTest" | "Fallback") {
+    let use_now = if matches!(text(&group["type"]), "URLTest" | "Fallback" | "Smart") {
         !now.is_empty()
     } else {
         selected.is_empty() || (!members.is_empty() && !members.contains(&selected))
@@ -164,7 +164,7 @@ fn plan(request: &Value) -> Option<Vec<(&str, Vec<&str>)>> {
         let kind = text(&raw["type"]);
         if !matches!(
             kind,
-            "Selector" | "URLTest" | "Fallback" | "LoadBalance" | "Relay"
+            "Selector" | "URLTest" | "Fallback" | "Smart" | "LoadBalance" | "Relay"
         ) || !seen.insert(name)
         {
             continue;

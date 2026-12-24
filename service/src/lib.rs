@@ -290,7 +290,7 @@ impl Service {
                     return routing::snapshot(state.proxies(), args);
                 };
                 let generation = engine.proxy_revision();
-                if let Some(delta) = self.proxies.delta(generation, args, |name| engine.selected(name)) {
+                if let Some(delta) = self.proxies.delta(generation, args, |name| Some((engine.selected(name)?, engine.smart_status(name)))) {
                     return Ok(delta);
                 }
                 let response = state.proxies();
@@ -448,6 +448,11 @@ impl Service {
                 let id = string(&args["profileId"])?;
                 ensure!(funclash_profile::panel::accepts_target(method, id, next.active.as_deref(), &[]), "inactive profile");
                 let (group, proxy) = (string(&args["group"])?, string(&args["proxy"])?);
+                if let Some(engine) = state.engine.as_ref().filter(|e| e.smart_status(group).is_some()) {
+                    engine.pin_smart(group, proxy)?;
+                    self.updates.send_replace(state.data.snapshot());
+                    return Ok(json!(true));
+                }
                 let profile = next.get_mut(id)?;
                 let picks = profile.picks.as_object_mut().context("invalid picks")?;
                 if proxy.is_empty() {

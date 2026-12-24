@@ -41,7 +41,7 @@ pub(crate) fn definition(group: &Value) -> Value {
     ] {
         let value = &group[key];
         let include = match key {
-            "tolerance" => group["type"] == "url-test",
+            "tolerance" => matches!(group["type"].as_str(), Some("url-test" | "smart")),
             "default-selected" => group["type"] == "select",
             "strategy" => group["type"] == "load-balance",
             "hash-key" => group["type"] == "load-balance" && group["strategy"] != "round-robin",

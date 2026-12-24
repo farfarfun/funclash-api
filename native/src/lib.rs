@@ -508,7 +508,7 @@ impl Core {
                     return routing::snapshot(json!({"proxies":{},"all":[]}), a);
                 };
                 let generation = engine.proxy_revision();
-                if let Some(delta) = self.proxies.delta(generation, a, |name| engine.selected(name)) {
+                if let Some(delta) = self.proxies.delta(generation, a, |name| Some((engine.selected(name)?, engine.smart_status(name)))) {
                     return Ok(delta);
                 }
                 let response = routing::proxies(engine.proxies(), &s.config);
@@ -520,7 +520,9 @@ impl Core {
                 let (name, member) = (string(&a["group-name"])?, string(&a["proxy-name"])?);
                 let engine = s.engine()?;
                 let before = engine.selected(name);
-                let result = if member.is_empty() {
+                let result = if engine.smart_status(name).is_some() {
+                    engine.pin_smart(name, member)
+                } else if member.is_empty() {
                     engine.clear_selection(name)
                 } else {
                     engine.select(name, member)
