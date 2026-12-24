@@ -109,8 +109,8 @@ fn shared(method: &str) -> Option<PanelPermission> {
 pub fn permission(method: &str) -> Option<PanelPermission> {
     use PanelPermission::*;
     Some(match method {
-        "panel.audit" | "panel.devices" => OwnerRead,
-        "panel.pair" | "panel.revoke" => OwnerWrite,
+        "panel.audit" | "panel.devices" | "panel.trafficReport" => OwnerRead,
+        "panel.pair" | "panel.revoke" | "panel.trafficSettings" => OwnerWrite,
         "panel.getProviders" => Read,
         "panel.updateProvider" => Write,
         _ => return shared(method),

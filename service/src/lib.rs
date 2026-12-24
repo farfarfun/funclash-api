@@ -40,6 +40,7 @@ struct State {
     activity: Option<Activity>,
     logs: Option<dashboard::Logs>,
     history: [traffic::History; 2],
+    usage: traffic::Ledger,
 }
 
 impl State {
@@ -71,6 +72,7 @@ impl State {
                 }
             }
         } else {
+            self.usage.flush();
             self.listener = None;
         }
         self.logs = logs;
@@ -155,6 +157,7 @@ impl Service {
             activity: None,
             logs: None,
             history: Default::default(),
+            usage: traffic::Ledger::open(&root, now() / 1000),
         };
         if state.data.running {
             match state.activate(state.engine.clone(), true).await {
@@ -204,6 +207,22 @@ impl Service {
             | "panel.restoreSubscriptions" => return self.webdav(method, args).await,
             "panel.getStartTime" => return Ok(self.updates.borrow()["startedAt"].clone()),
             "panel.delays" => return self.delays(args).await,
+            "panel.trafficReport" => return self.state.lock().await.usage.report(args),
+            "panel.trafficSettings" => {
+                let mut state = self.state.lock().await;
+                let State { engine, usage, .. } = &mut *state;
+                let time = now() / 1000;
+                if let Some(e) = engine.as_ref() {
+                    usage.tick(time, &e.traffic_by_outbound());
+                    e.visit_usage(usage.enabled(), |row, bytes| usage.attribute(time, row, bytes));
+                }
+                let result = usage.configure(time, args)?;
+                if let Some(e) = engine {
+                    if args["clear"] == true { e.visit_usage(false, |_,_|{}); }
+                    e.visit_usage(usage.enabled(), |_,_|{});
+                }
+                return Ok(result);
+            }
             "getTraffic" | "getTotalTraffic" | "getTrafficSnapshot" => {
                 let mut state = self.state.lock().await;
                 let State { engine, history, .. } = &mut *state;
@@ -519,6 +538,7 @@ impl Service {
             return Err(error.error.into());
         }
         if reset_counters {
+            state.usage.reset();
             for history in &mut state.history {
                 history.reset_counter();
             }
@@ -564,11 +584,14 @@ impl Service {
         if state.listener.is_none() {
             return;
         }
-        let State { engine, history, activity, .. } = &mut *state;
+        let State { engine, history, activity, usage, .. } = &mut *state;
         let Some(engine) = engine else { return };
-        let hour = now() / 3_600_000;
+        let time = now() / 1000;
+        let totals = engine.traffic_by_outbound();
         let counters = engine.traffic();
-        traffic::record(history, hour, &counters, &engine.traffic_by_outbound()["proxy"]);
+        traffic::record(history, time / 3600, &counters, &totals["proxy"]);
+        usage.tick(time, &totals);
+        engine.visit_usage(usage.enabled(), |row, bytes| usage.attribute(time, row, bytes));
         if self.traffic.receiver_count() == 0 {
             return;
         }

@@ -47,6 +47,7 @@ struct State {
     profile_id: Option<i64>,
     test_url: String,
     history: [traffic::History; 2],
+    usage: traffic::Ledger,
     tasks: JoinSet<()>,
     observers: JoinSet<()>,
     #[cfg(target_os = "android")]
@@ -185,11 +186,14 @@ impl Core {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 let Some(state) = weak.upgrade() else { break };
                 let mut state = state.lock().await;
-                let State { engine: Some(engine), running: Some(_), history, .. } = &mut *state else {
+                let State { engine: Some(engine), running: Some(_), history, usage, .. } = &mut *state else {
                     continue;
                 };
                 let Ok(now) = std::time::UNIX_EPOCH.elapsed() else { continue };
-                traffic::record(history, now.as_secs() / 3600, &engine.traffic(), &engine.traffic_by_outbound()["proxy"]);
+                let totals = engine.traffic_by_outbound();
+                traffic::record(history, now.as_secs() / 3600, &engine.traffic(), &totals["proxy"]);
+                usage.tick(now.as_secs(), &totals);
+                engine.visit_usage(usage.enabled(), |row, bytes| usage.attribute(now.as_secs(), row, bytes));
             }
         });
         let tx = self.tx.clone();
@@ -338,6 +342,7 @@ impl Core {
         s.start_pending = false;
         if let Some((requests, dns)) = subscriptions {
             for history in &mut s.history { history.reset_counter(); }
+            s.usage.reset();
             self.subscribe(s, &engine, requests, dns);
         }
         s.ranker = Default::default();
@@ -392,7 +397,25 @@ impl Core {
             "initClash" => {
                 let home = PathBuf::from(string(&a["home-dir"])?).canonicalize()?;
                 ensure!(home.is_dir(), "invalid home directory");
+                if s.home.as_ref() != Some(&home) {
+                    s.usage = traffic::Ledger::open(&home, std::time::UNIX_EPOCH.elapsed()?.as_secs());
+                }
                 s.home = Some(home);
+            }
+            "trafficReport" => return s.usage.report(a),
+            "trafficSettings" => {
+                let now = std::time::UNIX_EPOCH.elapsed()?.as_secs();
+                let State { engine, usage, .. } = &mut *s;
+                if let Some(e) = engine {
+                    usage.tick(now, &e.traffic_by_outbound());
+                    e.visit_usage(usage.enabled(), |row, bytes| usage.attribute(now, row, bytes));
+                }
+                let result = usage.configure(now, a)?;
+                if let Some(e) = engine {
+                    if a["clear"] == true { e.visit_usage(false, |_,_|{}); }
+                    e.visit_usage(usage.enabled(), |_,_|{});
+                }
+                return Ok(result);
             }
             "getIsInit" => return Ok(json!(s.home.is_some())),
             "shutdown" => *s = State::default(),
@@ -473,6 +496,7 @@ impl Core {
                 }
             }
             "stopListener" => {
+                s.usage.flush();
                 s.start_pending = false;
                 s.running = None;
                 if let Some(e) = &s.engine {
