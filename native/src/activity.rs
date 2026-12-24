@@ -46,6 +46,8 @@ fn connection(row: &mut Value) -> bool {
         | "specialRules" | "specialProxy" => value.is_string(),
         _ => false,
     });
+    let mut timeline = Value::Null;
+    funclash_common::activity::attach_timeline(row, &mut timeline);
     row.as_object_mut()
         .unwrap()
         .retain(|key, value| match key.as_str() {
@@ -53,6 +55,9 @@ fn connection(row: &mut Value) -> bool {
             "upload" | "download" => value.is_u64(),
             _ => false,
         });
+    if let Value::Object(fields) = timeline {
+        row.as_object_mut().unwrap().extend(fields);
+    }
     true
 }
 
@@ -84,12 +89,13 @@ pub fn dns(mut row: Value) -> Option<Value> {
 
 #[test]
 fn stable_fields_survive_new_private_engine_properties() {
-    let row = json!({"id":"1","start":"2026-12-23T00:00:00Z","metadata":{"sourceIP":"127.0.0.1","inboundUser":"private","dnsMode":"future"},"chains":["G"],"rule":"","rulePayload":"","providerChains":["private"]});
+    let row = json!({"id":"1","start":"2026-12-23T00:00:00Z","metadata":{"sourceIP":"127.0.0.1","inboundUser":"private","dnsMode":"future"},"chains":["G"],"rule":"","rulePayload":"","providerChains":["private"],"timings":{"tcp":123,"private":2},"failureStage":"private"});
     let result =
         snapshot(json!({"connections":[row,{},false],"internal":"private","uploadTotal":42}))
             .unwrap();
     assert_eq!(result["connections"].as_array().unwrap().len(), 1);
     assert_eq!(result["uploadTotal"], 42);
+    assert_eq!(result["connections"][0]["timings"], json!({"tcp":123}));
     assert_eq!(
         result["connections"][0]["metadata"],
         json!({"sourceIP":"127.0.0.1"})

@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
 use funclash_profile::activity::{connection, dns};
+pub use funclash_profile::activity::attach_timeline;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::hash::{BuildHasher, RandomState};
@@ -122,7 +123,10 @@ impl LiveSnapshot {
                     .iter()
                     .map(|row| {
                         format!(
-                            "{}\n{}\n{}\n{}",
+                            "{}\n{}\n{}\n{}\n{}\n{}\n{}",
+                            row["failureStage"].as_str().map_or("", |_| "failed"),
+                            row["failureStage"].as_str().unwrap_or_default(),
+                            row["rule"].as_str().unwrap_or_default(),
                             row["host"].as_str().unwrap_or_default(),
                             row["type"].as_str().unwrap_or_default(),
                             row["route"].as_str().unwrap_or_default(),
@@ -170,7 +174,10 @@ fn recent(rows: &VecDeque<Value>, args: &Value) -> Result<Value> {
             return true;
         }
         let mut fields = String::new();
-        for key in ["host", "type", "route"] {
+        if row["failureStage"].is_string() {
+            fields.push_str("failed\n");
+        }
+        for key in ["host", "type", "route", "rule", "failureStage"] {
             if let Some(value) = row[key].as_str() {
                 fields.push_str(&value.to_lowercase());
                 fields.push('\n');

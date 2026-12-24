@@ -1,13 +1,30 @@
 use serde_json::{json, Value};
 
+const STAGES: [&str; 4] = ["dns", "tcp", "tls", "firstByte"];
+
+pub fn attach_timeline(item: &Value, row: &mut Value) {
+    if let Some(timings) = item.get("timings") {
+        for key in STAGES {
+            if let Some(us) = timings[key].as_u64().filter(|v| *v <= 9_007_199_254_740_991) {
+                row["timings"][key] = us.into();
+            }
+        }
+    }
+    if let Some(stage @ ("dns" | "tcp" | "tls" | "dial")) = item["failureStage"].as_str() {
+        row["failureStage"] = stage.into();
+    }
+}
+
 pub fn connection(item: &Value) -> Value {
     let meta = &item["metadata"];
     let host = meta["host"]
         .as_str()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| text(&meta["destinationIP"]));
-    json!({"start":item["start"],"rule":item["rule"],"rulePayload":item["rulePayload"],
-        "host":host,"port":meta["destinationPort"],"type":meta["network"],"route":item["chains"][0],"up":item["upload"],"down":item["download"]})
+    let mut row = json!({"start":item["start"],"rule":item["rule"],"rulePayload":item["rulePayload"],
+        "host":host,"port":meta["destinationPort"],"type":meta["network"],"route":item["chains"][0],"up":item["upload"],"down":item["download"]});
+    attach_timeline(item, &mut row);
+    row
 }
 
 pub fn dns(item: &Value) -> Value {
@@ -70,6 +87,10 @@ pub(crate) fn filter(request: &Value) -> Option<String> {
                 }
                 fields.extend(strings(&meta["destinationGeoIP"]));
                 fields.extend([text(&row["rule"]), text(&row["rulePayload"])]);
+                if let Some(stage) = row["failureStage"].as_str() {
+                    fields.extend(["failed", stage]);
+                }
+                fields.extend(STAGES.into_iter().filter(|key| row["timings"][*key].is_u64()));
             }
             "dns" => {
                 fields.push(text(&row["type"]));
@@ -117,6 +138,18 @@ pub(crate) fn summary(request: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostics_filter_observed_stages_and_strip_untrusted_fields() {
+        let item = json!({"timings":{"dns":10,"tcp":"secret","tls":-1,"private":123},"failureStage":"tcp"});
+        let projected = connection(&item);
+        assert_eq!(projected["timings"], json!({"dns":10}));
+        assert_eq!(projected["failureStage"], "tcp");
+        assert!(!projected.to_string().contains("secret"));
+        let rows = json!([item, {"failureStage":"private"}]);
+        assert!(connection(&rows[1]).get("failureStage").is_none());
+        assert_eq!(filter(&json!({"kind":"connections","rows":rows,"query":"failed tcp dns"})).unwrap(), "[0]");
+    }
 
     #[test]
     fn public_activity_does_not_forward_private_metadata() {
