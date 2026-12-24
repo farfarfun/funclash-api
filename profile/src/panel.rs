@@ -118,7 +118,7 @@ pub fn permission(method: &str) -> Option<PanelPermission> {
 }
 
 pub fn desktop_allows(method: &str) -> bool {
-    shared(method).is_some()
+    method == "panel.retryTunAuthorization" || shared(method).is_some()
 }
 
 pub fn accepts_target(method: &str, id: &str, active: Option<&str>, profiles: &[String]) -> bool {
@@ -194,6 +194,8 @@ mod tests {
 
     #[test]
     fn hosts_share_only_the_common_commands() {
+        assert!(desktop_allows("panel.retryTunAuthorization"));
+        assert!(permission("panel.retryTunAuthorization").is_none());
         for name in [
             "getTrafficSnapshot",
             "panel.selectProxy",

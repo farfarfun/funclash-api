@@ -142,7 +142,10 @@ impl Service {
         let port = network.port;
         let mut data = Profiles::load(&root, key).await?;
         #[cfg(unix)]
-        if tunnel.is_some() && !cfg!(target_os = "android") {
+        {
+            data.has_tunnel = tunnel.is_some();
+        }
+        if data.has_tunnel && !cfg!(target_os = "android") {
             ensure!(data.active.is_some(), "import a subscription first");
             data.vpn = Some(network);
             data.running = true;

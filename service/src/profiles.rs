@@ -207,6 +207,8 @@ pub(super) struct Profiles {
     #[serde(skip)]
     pub vpn: Option<Network>,
     #[serde(skip)]
+    pub has_tunnel: bool,
+    #[serde(skip)]
     pub started: Option<u64>,
 }
 
@@ -282,6 +284,7 @@ impl Profiles {
             mode: "rule".into(),
             running: false,
             vpn: None,
+            has_tunnel: false,
             started: None,
         })
     }
@@ -309,7 +312,7 @@ impl Profiles {
             .webdav
             .as_ref()
             .map_or_else(|| json!({"configured":false}), webdav::WebDav::summary);
-        json!({"serviceVersion":env!("CARGO_PKG_VERSION"),"supportsLiveSearch":true,"supportsTrafficHistory":true,"supportsActivityPages":true,"supportsDelayDetails":true,"supportsProviders":true,"supportsDnsOverrides":true,"supportsAddedRules":true,"webDav":webdav, "profiles":profiles, "active":self.active, "mode":self.mode, "startedAt":self.started})
+        json!({"serviceVersion":env!("CARGO_PKG_VERSION"),"tunEnabled":self.has_tunnel && self.started.is_some(),"supportsLiveSearch":true,"supportsTrafficHistory":true,"supportsActivityPages":true,"supportsDelayDetails":true,"supportsProviders":true,"supportsDnsOverrides":true,"supportsAddedRules":true,"webDav":webdav, "profiles":profiles, "active":self.active, "mode":self.mode, "startedAt":self.started})
     }
 
     pub fn get(&self, id: &str) -> Result<&Profile> {
