@@ -47,6 +47,7 @@ pub(super) fn conflicts(config: &Value) -> bool {
 
 fn summarize(status: &Value) -> Value {
     let mut result = match status["BackendState"].as_str() {
+        Some("Running") if status["Self"]["Online"] == false => json!({"state":"offline"}),
         Some("Running") => json!({"state":"online"}),
         Some("NeedsLogin" | "NeedsMachineAuth") => json!({"state":"login"}),
         _ => json!({"state":"connecting"}),
@@ -237,7 +238,8 @@ impl Core {
                 && state.profile_id == a["profile"].as_i64()
                 && state.running.is_some()
                 && state.tailnet.is_none()
-                && !conflicts(&state.config),
+                && !conflicts(&state.config)
+                && !Path::new("/sys/class/net/tailscale0").exists(),
             "inactive profile"
         );
         state
@@ -290,6 +292,12 @@ mod tests {
         let live = summarize(&status);
         assert_eq!(live["peers"][0]["ip"], "100.64.0.2");
         assert!(!live.to_string().contains("private"));
+        status["Self"] = json!({"Online":false});
+        assert_eq!(summarize(&status), json!({"state":"offline"}));
+        status["Self"]["Online"] = true.into();
+        assert_eq!(summarize(&status), live);
+        status["BackendState"] = "NeedsLogin".into();
+        assert_eq!(summarize(&status), json!({"state":"login"}));
         status["BackendState"] = "Starting".into();
         assert_eq!(summarize(&status), json!({"state":"connecting"}));
     }
