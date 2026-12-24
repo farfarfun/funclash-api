@@ -30,6 +30,8 @@ mod yaml;
 pub fn process_request(request: &str) -> Option<String> {
     let request: serde_json::Value = serde_json::from_str(request).ok()?;
     match request["op"].as_str()? {
+        #[cfg(not(target_arch = "wasm32"))]
+        "preview" => Some(runtime::preview(request).to_string()),
         "compare" => Some(changes::compare(&request).unwrap_or_default().to_string()),
         "keys" => Some(indexing::keys(&request).unwrap_or_default().to_string()),
         "label" => Some(indexing::label(&request)?.to_string()),

@@ -354,9 +354,131 @@ fn source(raw: Fields, script: Option<&str>, subscription: bool) -> Result<Field
     Ok(raw)
 }
 
+fn origins(trace: &mut Fields, req: &Request, raw: &Fields, dns: &Fields, present: &[String]) {
+    let scripted = req.script.as_ref().is_some_and(|s| !s.is_empty());
+    let untrusted = req.subscription || scripted;
+    let defaults = raw.get("dns").is_none_or(|v| v["enable"] != true);
+    for key in [
+        "dns.enable",
+        "dns.nameserver",
+        "dns.fallback",
+        "dns.enhanced-mode",
+        "dns.fake-ip-range",
+        "dns.nameserver-policy",
+        "dns.listen",
+        "rules",
+        "listeners",
+        "tunnels",
+        "bind-address",
+        "mixed-port",
+        "allow-lan",
+        "external-controller",
+        "tun",
+    ] {
+        let mut steps = Vec::new();
+        if present.iter().any(|name| name == key) {
+            steps.push(if req.subscription {
+                "subscription"
+            } else {
+                "local"
+            });
+        }
+        if scripted {
+            steps.push("script");
+        }
+        let inbound = matches!(key, "listeners" | "tunnels" | "bind-address" | "dns.listen");
+        if untrusted && inbound {
+            steps.push("filtered");
+        }
+        if let Some(field) = key.strip_prefix("dns.") {
+            if defaults && matches!(field, "enable" | "nameserver" | "enhanced-mode") {
+                steps.push("default");
+            }
+            if let Some(value) = dns.get(field) {
+                steps.push(
+                    if value == ""
+                        || value.as_array().is_some_and(Vec::is_empty)
+                        || value.as_object().is_some_and(Fields::is_empty)
+                    {
+                        "clear"
+                    } else {
+                        "override"
+                    },
+                );
+            }
+            if field == "nameserver" && req.append_system_dns {
+                steps.push("system");
+            }
+        }
+        match key {
+            "rules" if !req.rules.is_empty() => steps.push("custom"),
+            "rules" => {
+                if !req.added_rules.is_empty() {
+                    steps.push("prepend");
+                }
+                if req.match_target.is_some() {
+                    steps.push("match");
+                }
+            }
+            "tun" => {
+                if req.panel_port.is_some_and(|p| (1..=65535).contains(&p)) {
+                    steps.push("panel");
+                }
+                if !selected(&req.overrides, "tun", false).is_empty() {
+                    steps.push("override");
+                }
+                steps.push("settings");
+            }
+            "mixed-port" | "allow-lan" | "external-controller" => steps.push("settings"),
+            _ => {}
+        }
+        if req.safe_mode
+            && (matches!(
+                key,
+                "listeners" | "tunnels" | "dns.listen" | "external-controller" | "tun"
+            ))
+        {
+            steps.push("safe");
+        }
+        if !steps.is_empty() {
+            trace.insert(key.into(), json!(steps));
+        }
+    }
+}
+
 pub fn prepare(request: &str) -> Result<Value, String> {
     let req: Request = serde_json::from_str(request).map_err(|_| "invalid profile request")?;
-    let mut raw = source(req.raw, req.script.as_deref(), req.subscription)?;
+    assemble(req, None)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn preview(input: Value) -> Value {
+    let mut trace = Fields::new();
+    let result = serde_json::from_value(input)
+        .map_err(|_| "invalid profile request".to_owned())
+        .and_then(|req| assemble(req, Some(&mut trace)));
+    match result {
+        Ok(config) => {
+            json!({"yaml":String::from_utf8_lossy(&crate::yaml::encode(&config)), "trace":trace})
+        }
+        Err(error) => json!({"error":error}),
+    }
+}
+
+fn assemble(mut req: Request, trace: Option<&mut Fields>) -> Result<Value, String> {
+    let input = std::mem::take(&mut req.raw);
+    let mut present = Vec::new();
+    if trace.is_some() {
+        present.extend(input.keys().cloned());
+        if let Some(Value::Object(fields)) = input.get("dns") {
+            present.extend(fields.keys().map(|k| format!("dns.{k}")));
+        }
+    }
+    let mut raw = source(input, req.script.as_deref(), req.subscription)?;
+    let dns = selected(&req.overrides, "dns", req.keep_empty_dns);
+    if let Some(trace) = trace {
+        origins(trace, &req, &raw, &dns, &present);
+    }
     let patch = req.patch;
     controller(&mut raw, &patch, req.safe_mode)?;
     for key in [
@@ -443,11 +565,7 @@ pub fn prepare(request: &str) -> Result<Value, String> {
             hosts.insert(key.clone(), value);
         }
     }
-    configure_dns(
-        &mut raw,
-        selected(&req.overrides, "dns", req.keep_empty_dns),
-        req.append_system_dns,
-    )?;
+    configure_dns(&mut raw, dns, req.append_system_dns)?;
     let ntp = selected(&req.overrides, "ntp", false);
     if !ntp.is_empty() {
         section(&mut raw, "ntp").extend(ntp);

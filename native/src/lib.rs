@@ -20,6 +20,7 @@ use tokio::{
 mod android;
 mod activity;
 mod files;
+mod offline;
 mod probes;
 use funclash_common::{probe, routing, rpc::{Channel, string}, traffic};
 
@@ -365,6 +366,12 @@ impl Core {
                 | "dumpRuleSet"
         ) {
             return files::invoke(method, a);
+        }
+        if method == "tryRules" {
+            let state = self.state.lock().await;
+            let (current, picks) = (state.config.clone(), state.picks.clone());
+            drop(state);
+            return offline::compare(current, picks, a).await;
         }
         if method == "parseSubscriptionQuota" {
             return Ok(funclash_common::subscription::quota(string(a)?));
