@@ -373,12 +373,13 @@ impl Service {
         if let Some((url, label, revision)) = download {
             let mut profile = timeout(
                 Duration::from_secs(30),
-                Profile::download(&self.client, &url, &label),
+                Profile::fetch(&self.client, &url, &label, revision.as_ref()),
             )
             .await??;
             let (_writer, state) = self.begin_write().await;
             let current = &state.data;
             let mut next = current.clone();
+            let mut changed = true;
             if let Some(revision) = revision {
                 let previous = next.get_mut(string(args)?)?;
                 if scheduled.is_some() && (!previous.due(now()) || !previous.same_routing(&revision)) {
@@ -392,14 +393,19 @@ impl Service {
                 profile.observe_quota(previous);
                 profile.retain_edits(previous);
                 profile.updated = profile.updated.max(previous.updated.saturating_add(1));
-                previous.previous = None;
-                profile.previous = Some(std::sync::Arc::new(previous.clone()));
+                changed = !profile.same_config(previous);
+                if changed {
+                    previous.previous = None;
+                    profile.previous = Some(std::sync::Arc::new(previous.clone()));
+                } else {
+                    profile.previous = previous.previous.clone();
+                }
                 *previous = profile;
             } else {
                 next.insert(profile)?;
             }
             let reload = next.active != current.active
-                || args
+                || changed && args
                     .as_str()
                     .is_some_and(|id| Some(id) == next.active.as_deref());
             self.commit(state, next, reload).await?;

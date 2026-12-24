@@ -441,7 +441,7 @@ rules: ['RULE-SET,list,Proxy', 'MATCH,DIRECT']
 async fn provider_download_respects_configured_limit() -> Result<()> {
     let (url, server) = serve(|_| ["socks5://127.0.0.1:9020#Office".into()]).await?;
     let mut config = json!({"proxy-providers":{"nodes":{"type":"http","url":url,"size-limit":10}}});
-    let error = providers::resolve(&mut config, &Url::parse(&url)?)
+    let error = providers::resolve(&mut config, &Url::parse(&url)?, None)
         .await
         .unwrap_err();
     server.await??;
@@ -546,6 +546,75 @@ async fn failed_refreshes_back_off_by_source_and_revision() -> Result<()> {
     assert_eq!(failures[&replacement].0, 1);
     service.refresh_due(update, vec![], &mut failures, start).await;
     assert!(failures.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn conditional_refresh_reuses_cached_payload_without_reloading_or_leaking_tags() -> Result<()>
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/profile", listener.local_addr()?);
+    let body = format!(
+        "proxy-providers:\n  team: {{type: http, url: {url}/nodes}}\nrules: ['MATCH,Proxy']"
+    );
+    let server = tokio::spawn(async move {
+        for (path, expected, tag, data) in [
+            ("/profile", false, "root", body.as_str()),
+            (
+                "/profile/nodes",
+                false,
+                "nodes",
+                "socks5://127.0.0.1:9020#Office",
+            ),
+            ("/profile", true, "root", ""),
+            ("/profile/nodes", true, "nodes", ""),
+            ("/profile", true, "root", body.as_str()),
+            ("/profile/nodes", true, "nodes", ""),
+            ("/different", false, "root", ""),
+        ] {
+            let (mut socket, _) = listener.accept().await?;
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") && request.len() < 8192 {
+                request.push(socket.read_u8().await?);
+            }
+            let headers = std::str::from_utf8(&request)?.to_lowercase();
+            assert!(headers.starts_with(&format!("get {path} ")));
+            assert_eq!(headers.contains("if-none-match:"), expected);
+            if expected {
+                assert!(headers.contains(&format!("if-none-match: \"{tag}\"")));
+            }
+            let status = if data.is_empty() {
+                "304 Not Modified"
+            } else {
+                "200 OK"
+            };
+            socket.write_all(format!("HTTP/1.1 {status}\r\nETag: \"{tag}\"\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{data}",data.len()).as_bytes()).await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    });
+    let client = Engine::from_yaml("rules: ['MATCH,DIRECT']")?;
+    let old = Profile::download(&client, &url, "test").await?;
+    let mut next = Profile::fetch(&client, &url, "test", Some(&old)).await?;
+    assert!(old.same_config(&next));
+    let args = next.providers()[0].clone();
+    next.refresh_provider(&args).await?;
+    assert!(old.same_config(&next));
+    assert!(next.refresh_provider(&args).await.is_err());
+    let full = Profile::fetch(&client, &url, "test", Some(&next)).await?;
+    assert!(old.same_config(&full));
+    assert!(!next.summary().to_string().contains("etag"));
+    assert!(
+        Profile::fetch(
+            &client,
+            &url.replace("/profile", "/different"),
+            "test",
+            Some(&old)
+        )
+        .await
+        .is_err()
+    );
+    server.await??;
     Ok(())
 }
 

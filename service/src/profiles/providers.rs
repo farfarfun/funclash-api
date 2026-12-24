@@ -1,6 +1,6 @@
 use super::*;
-use reqwest::{Client, header, redirect};
 use funclash_common::address::public;
+use reqwest::{Client, header, redirect};
 use url::Host;
 
 const MAX_BODY: usize = 8 << 20;
@@ -37,7 +37,12 @@ async fn client(url: &Url, origin: &Url) -> Result<Client> {
     Ok(builder.build()?)
 }
 
-async fn download(origin: &Url, provider: &Value, limit: usize) -> Result<Vec<u8>> {
+async fn download(
+    origin: &Url,
+    provider: &Value,
+    limit: usize,
+    validator: &mut Option<String>,
+) -> Result<Option<Vec<u8>>> {
     let mut url = Url::parse(string(&provider["url"])?)?;
     let mut headers = header::HeaderMap::new();
     if !provider["header"].is_null() {
@@ -58,7 +63,14 @@ async fn download(origin: &Url, provider: &Value, limit: usize) -> Result<Vec<u8
             }
         }
     }
+    let initial = url.clone();
     for _ in 0..5 {
+        headers.remove(header::IF_NONE_MATCH);
+        if url == initial
+            && let Some(tag) = validator.as_deref()
+        {
+            headers.insert(header::IF_NONE_MATCH, header::HeaderValue::from_str(tag)?);
+        }
         let mut response = client(&url, origin)
             .await?
             .get(url.clone())
@@ -66,6 +78,13 @@ async fn download(origin: &Url, provider: &Value, limit: usize) -> Result<Vec<u8
             .send()
             .await
             .map_err(reqwest::Error::without_url)?;
+        if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+            ensure!(
+                headers.contains_key(header::IF_NONE_MATCH),
+                "missing provider cache"
+            );
+            return Ok(None);
+        }
         if response.status().is_redirection() {
             let next = url.join(
                 response
@@ -85,6 +104,11 @@ async fn download(origin: &Url, provider: &Value, limit: usize) -> Result<Vec<u8
             continue;
         }
         ensure!(response.status().is_success(), "provider download failed");
+        *validator = if url == initial {
+            etag(response.headers())
+        } else {
+            None
+        };
         let length = response.content_length().unwrap_or_default();
         ensure!(length <= limit as u64, "provider too large");
         let mut body = Vec::with_capacity((length as usize).min(64 << 10));
@@ -97,7 +121,7 @@ async fn download(origin: &Url, provider: &Value, limit: usize) -> Result<Vec<u8
             body.extend_from_slice(&chunk);
         }
         ensure!(!body.is_empty(), "empty provider");
-        return Ok(body);
+        return Ok(Some(body));
     }
     bail!("too many provider redirects")
 }
@@ -153,6 +177,8 @@ pub(super) struct Source {
     updated: u64,
     size: usize,
     interval: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    etag: Option<String>,
 }
 
 impl Source {
@@ -164,7 +190,12 @@ impl Source {
         }
     }
 
-    async fn fetch(&self, origin: &Url, remaining: usize) -> Result<(Value, usize)> {
+    async fn fetch(
+        &mut self,
+        origin: &Url,
+        remaining: usize,
+        cached: Option<&Value>,
+    ) -> Result<(Value, usize)> {
         let provider = &self.options;
         ensure!(
             provider["proxy"].is_null() || provider["proxy"] == "" || provider["proxy"] == "DIRECT",
@@ -189,7 +220,14 @@ impl Source {
             .unwrap_or("yaml")
             .to_owned();
         ensure!(!proxy || format == "yaml", "unsupported proxy format");
-        let bytes = download(origin, provider, remaining.min(limit)).await?;
+        if cached.is_none() {
+            self.etag = None;
+        }
+        let Some(bytes) = download(origin, provider, remaining.min(limit), &mut self.etag).await?
+        else {
+            ensure!(self.size <= remaining, "providers too large");
+            return Ok((cached.context("missing provider cache")?.clone(), self.size));
+        };
         let downloaded = bytes.len();
         let (data, size) = tokio::task::spawn_blocking(move || -> Result<_> {
             let data = payload(proxy, &behavior, &format, bytes)?;
@@ -203,7 +241,11 @@ impl Source {
     }
 }
 
-pub(super) async fn resolve(config: &mut Value, origin: &Url) -> Result<Vec<Source>> {
+pub(super) async fn resolve(
+    config: &mut Value,
+    origin: &Url,
+    previous: Option<&Profile>,
+) -> Result<Vec<Source>> {
     let mut remaining = TOTAL;
     let mut sources = Vec::new();
     for (key, kind) in [("proxy-providers", "Proxy"), ("rule-providers", "Rule")] {
@@ -239,8 +281,22 @@ pub(super) async fn resolve(config: &mut Value, origin: &Url) -> Result<Vec<Sour
                 updated: 0,
                 size: 0,
                 interval,
+                etag: None,
             };
-            let (data, size) = source.fetch(origin, remaining).await?;
+            let cached = previous.and_then(|p| {
+                let old = p
+                    .sources
+                    .iter()
+                    .find(|s| s.kind == kind && s.name == *name && s.options == source.options)?;
+                let payload = &p.routing[key][name.as_str()]["payload"];
+                if !payload.is_array() {
+                    return None;
+                }
+                source.etag = old.etag.clone();
+                source.size = old.size;
+                Some(payload)
+            });
+            let (data, size) = source.fetch(origin, remaining, cached).await?;
             source.size = size;
             source.updated = now();
             remaining -= size;
@@ -296,9 +352,17 @@ impl Profile {
                     .context("providers too large")?;
             }
         }
-        let (payload, size) = source.fetch(&Url::parse(&self.url)?, remaining).await?;
         let key = source.key();
         let name = source.name.clone();
+        let cached = &self.routing[key][&name]["payload"];
+        let mut refreshed = source.clone();
+        let (payload, size) = refreshed
+            .fetch(
+                &Url::parse(&self.url)?,
+                remaining,
+                cached.is_array().then_some(cached),
+            )
+            .await?;
         let routing = self.routing.clone();
         self.routing = tokio::task::spawn_blocking(move || {
             if routing[key][&name]["payload"] == payload {
@@ -310,6 +374,7 @@ impl Profile {
         })
         .await?;
         let source = &mut Arc::make_mut(&mut self.sources)[index];
+        source.etag = refreshed.etag;
         source.updated = now().max(source.updated.saturating_add(1));
         source.size = size;
         Ok(())
@@ -363,7 +428,7 @@ mod tests {
             assert!(socket.read(&mut [0; 4096]).await? > 0);
             socket.write_all(b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/\r\nContent-Length: 0\r\n\r\n").await
         });
-        let error = download(&url, &json!({"url":url.as_str()}), 1024)
+        let error = download(&url, &json!({"url":url.as_str()}), 1024, &mut None)
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), "private provider address");

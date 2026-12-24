@@ -56,6 +56,8 @@ pub(super) struct Profile {
     pub previous: Option<Arc<Profile>>,
     #[serde(default)]
     quota: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    etag: Option<String>,
     nodes: Arc<Value>,
     #[serde(default)]
     routing: Arc<Value>,
@@ -77,6 +79,18 @@ pub(super) fn now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+fn etag(headers: &http::HeaderMap) -> Option<String> {
+    let value = headers.get(http::header::ETAG)?.to_str().ok()?;
+    let quoted = value.strip_prefix("W/").unwrap_or(value);
+    (value.len() <= 1024
+        && quoted.len() >= 2
+        && quoted.starts_with('"')
+        && quoted.bytes().all(|b| b.is_ascii_graphic())
+        && quoted.ends_with('"')
+        && !quoted[1..quoted.len() - 1].contains('"'))
+    .then(|| value.to_owned())
 }
 
 impl Profile {
@@ -103,6 +117,7 @@ impl Profile {
 
     pub fn observe_quota(&mut self, previous: &Self) {
         if self.url == previous.url
+            && self.quota != previous.quota
             && let Some(quota) = &mut self.quota
         {
             funclash_profile::updates::observe_quota(
@@ -124,6 +139,16 @@ impl Profile {
     }
 
     pub async fn download(client: &Engine, source: &str, label: &str) -> Result<Self> {
+        Self::fetch(client, source, label, None).await
+    }
+
+    pub async fn fetch(
+        client: &Engine,
+        source: &str,
+        label: &str,
+        previous: Option<&Self>,
+    ) -> Result<Self> {
+        let previous = previous.filter(|p| p.url == source);
         ensure!(
             source.len() <= 8192 && label.len() <= 256,
             "invalid subscription"
@@ -138,10 +163,26 @@ impl Profile {
                     && url.password().is_none(),
                 "invalid subscription URL"
             );
-            let request = http::Request::get(url.as_str())
-                .header("user-agent", "Clash.Meta/FunClash")
-                .body(Vec::new())?;
+            let cached = previous.filter(|p| p.etag.is_some() && url == origin);
+            let mut request =
+                http::Request::get(url.as_str()).header("user-agent", "Clash.Meta/FunClash");
+            if let Some(tag) = cached.and_then(|p| p.etag.as_deref()) {
+                request = request.header(http::header::IF_NONE_MATCH, tag);
+            }
+            let request = request.body(Vec::new())?;
             let (response, truncated, _) = client.request_with("DIRECT", request, 8 << 20).await?;
+            if response.status() == http::StatusCode::NOT_MODIFIED {
+                let mut unchanged = cached.context("missing subscription cache")?.clone();
+                unchanged.updated = now();
+                if let Some(header) = response
+                    .headers()
+                    .get("subscription-userinfo")
+                    .and_then(|h| h.to_str().ok())
+                {
+                    unchanged.quota = Some(funclash_common::subscription::quota(header));
+                }
+                return Ok(unchanged);
+            }
             if response.status().is_redirection() {
                 let location = response
                     .headers()
@@ -160,6 +201,11 @@ impl Profile {
                 response.status().is_success() && !truncated,
                 "subscription download failed"
             );
+            let tag = if url == origin {
+                etag(response.headers())
+            } else {
+                None
+            };
             let quota = response
                 .headers()
                 .get("subscription-userinfo")
@@ -169,8 +215,19 @@ impl Profile {
                 Self::decode(std::str::from_utf8(response.body())?)
             })
             .await??;
-            let sources = providers::resolve(&mut routing, &origin).await?;
-            Self::validate(&nodes, &mut routing)?;
+            let sources = providers::resolve(&mut routing, &origin, previous).await?;
+            let old = previous.map(|p| (p.nodes.clone(), p.routing.clone()));
+            let (nodes, routing) = tokio::task::spawn_blocking(move || -> Result<_> {
+                Self::validate(&nodes, &mut routing)?;
+                if let Some((old_nodes, old_routing)) = old
+                    && *old_nodes == nodes
+                    && *old_routing == routing
+                {
+                    return Ok((old_nodes, old_routing));
+                }
+                Ok((Arc::new(nodes), Arc::new(routing)))
+            })
+            .await??;
             return Ok(Self {
                 id: String::new(),
                 settings: Settings::default(),
@@ -182,9 +239,10 @@ impl Profile {
                 url: source.to_owned(),
                 updated: now(),
                 previous: None,
+                etag: tag,
                 quota,
-                nodes: Arc::new(nodes),
-                routing: Arc::new(routing),
+                nodes,
+                routing,
                 sources: Arc::new(sources),
                 picks: json!({}),
                 added_rules: Arc::default(),

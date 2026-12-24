@@ -15,6 +15,7 @@ const HISTORY: usize = 8;
 pub struct Refreshes {
     sequence: u64,
     pending: HashMap<i64, (u64, Value)>,
+    validators: HashMap<i64, (Value, String)>,
     history: VecDeque<Snapshot>,
 }
 
@@ -66,6 +67,8 @@ fn snapshot(path: &Path) -> Result<Vec<u8>> {
 
 impl Refreshes {
     pub fn invalidate(&mut self, id: Option<i64>) {
+        self.validators
+            .retain(|key, _| id.is_some_and(|id| id != *key));
         self.pending
             .retain(|key, _| id.is_some_and(|id| id != *key));
         self.history
@@ -109,11 +112,32 @@ impl Refreshes {
                 return Err(Error::InvalidQuery);
             }
             self.sequence = self.sequence.wrapping_add(1).max(1);
+            let tag = self
+                .validators
+                .get(&id)
+                .filter(|(rev, _)| *rev == current)
+                .map(|(_, tag)| tag.as_str());
             self.pending.insert(id, (self.sequence, current));
-            return Ok(json!(self.sequence));
+            return Ok(if args["conditional"] == true {
+                json!({"ticket":self.sequence,"etag":tag})
+            } else {
+                json!(self.sequence)
+            });
         }
         let rollback = matches!(op, "stageRollback" | "commitRollback");
-        let staged = crate::archive::path(args, "staged").map_err(|_| Error::InvalidQuery)?;
+        let unchanged = !rollback && args["notModified"] == true;
+        let staged = if unchanged {
+            if self
+                .validators
+                .get(&id)
+                .is_none_or(|(rev, tag)| *rev != current || args["etag"] != *tag)
+            {
+                return Ok(Value::Null);
+            }
+            file.as_path()
+        } else {
+            crate::archive::path(args, "staged").map_err(|_| Error::InvalidQuery)?
+        };
         let (updated, quota, bytes) = if rollback {
             let old = self
                 .history
@@ -142,13 +166,21 @@ impl Refreshes {
             let previous = row["lastUpdateDate"].as_i64().unwrap_or_default();
             let updated = now.max(previous.saturating_add(1));
             let mut quota = args["quota"].clone();
-            funclash_profile::updates::observe_quota(
-                &mut quota,
-                &row["subscriptionInfo"],
-                previous.max(0) as u64,
-                updated.max(0) as u64,
-            );
-            (json!(updated), quota, snapshot(&file)?)
+            if unchanged && quota.is_null() {
+                quota = row["subscriptionInfo"].clone();
+            } else {
+                funclash_profile::updates::observe_quota(
+                    &mut quota,
+                    &row["subscriptionInfo"],
+                    previous.max(0) as u64,
+                    updated.max(0) as u64,
+                );
+            }
+            (
+                json!(updated),
+                quota,
+                if unchanged { vec![] } else { snapshot(&file)? },
+            )
         };
         if fs::metadata(staged).map_err(|_| Error::InvalidQuery)?.len() == 0 {
             return Err(Error::InvalidQuery);
@@ -162,21 +194,52 @@ impl Refreshes {
             ],
         )?;
         let mut files = Replacements::default();
-        files
-            .install_subscription(
-                &json!({"profile":{"id":id},"home":home,"staged":staged,"previous":true}),
-            )
-            .map_err(|_| Error::InvalidQuery)?;
+        if !unchanged {
+            files
+                .install_subscription(
+                    &json!({"profile":{"id":id},"home":home,"staged":staged,"previous":true}),
+                )
+                .map_err(|_| Error::InvalidQuery)?;
+        }
         let old_updated = row["lastUpdateDate"].take();
         let old_quota = row["subscriptionInfo"].take();
         row["lastUpdateDate"] = updated;
         row["subscriptionInfo"] = quota;
         let saved = revision(&row, &file)?;
         let active = super::subscriptions::active(&tx)?.unwrap_or_else(|| args["active"].as_i64());
-        let apply = funclash_profile::updates::apply(id, active, args["apply"] == true);
+        let apply =
+            funclash_profile::updates::apply(id, active, !unchanged && args["apply"] == true);
         tx.commit()?;
         files.commit();
-        self.invalidate(Some(id));
+        if unchanged {
+            self.pending.remove(&id);
+            if let Some(snapshot) = self
+                .history
+                .iter_mut()
+                .find(|s| s.id == id && s.revision == current)
+            {
+                snapshot.revision = saved.clone();
+            }
+        } else {
+            self.invalidate(Some(id));
+        }
+        if let Some(tag) = args["etag"].as_str().filter(|v| {
+            if rollback {
+                return false;
+            }
+            let body = v.strip_prefix("W/").unwrap_or(v);
+            v.len() <= 1024
+                && body.len() >= 2
+                && body.starts_with('"')
+                && body.ends_with('"')
+                && body.bytes().all(|c| c.is_ascii_graphic())
+                && !body[1..body.len() - 1].contains('"')
+        }) {
+            if self.validators.len() >= 128 {
+                self.validators.clear();
+            }
+            self.validators.insert(id, (saved.clone(), tag.to_owned()));
+        }
         if !bytes.is_empty() {
             if self.history.len() >= HISTORY {
                 self.history.pop_front();
@@ -237,6 +300,7 @@ mod tests {
         fs::rename(&temp, root.join("missing")).unwrap();
         assert!(store.request(&refresh.to_string()).is_err());
         fs::rename(root.join("missing"), &temp).unwrap();
+        refresh["etag"] = json!("\"cache-v1\"");
         let saved = call(refresh);
         assert_eq!(saved["result"]["apply"], "reload");
         assert_eq!(
@@ -245,8 +309,20 @@ mod tests {
         );
         assert_eq!(fs::read(&path).unwrap(), b"new");
         fs::remove_file(&temp).unwrap();
+        let start =
+            json!({"op":"beginRefresh","id":4,"url":"https://x","key":"","conditional":true});
+        let cache = call(start.clone());
+        assert_eq!(cache["etag"], "\"cache-v1\"");
+        let unchanged = call(json!({"op":"commitRefresh","id":4,"ticket":cache["ticket"],
+            "etag":cache["etag"],"notModified":true, "updated":124,"apply":true}));
+        assert_eq!(unchanged["result"]["apply"], "skip");
+        assert_eq!(
+            unchanged["result"]["profile"]["subscriptionInfo"],
+            saved["result"]["profile"]["subscriptionInfo"]
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"new");
         let mut rollback =
-            json!({"op":"stageRollback","id":4,"staged":temp,"expected":123,"apply":true});
+            json!({"op":"stageRollback","id":4,"staged":temp,"expected":124,"apply":true});
         call(rollback.clone());
         assert_eq!(fs::read(&temp).unwrap(), b"old");
         rollback["op"] = json!("commitRollback");
@@ -257,6 +333,7 @@ mod tests {
         assert!(result["result"]["profile"]["lastUpdateDate"].is_null());
         assert_eq!(fs::read(&path).unwrap(), b"old");
         assert!(store.request(&rollback.to_string()).is_err());
+        assert!(call(start)["etag"].is_null());
         drop(store);
         fs::remove_dir_all(root).unwrap();
     }
