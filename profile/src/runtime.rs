@@ -305,7 +305,20 @@ fn controller(raw: &mut Fields, patch: &Fields, safe: bool) -> Result<(), &'stat
     Ok(())
 }
 
+fn remove_redirect(tun: &mut Fields) {
+    for key in [
+        "auto-redirect",
+        "include-mac-address",
+        "exclude-mac-address",
+    ] {
+        tun.remove(key);
+    }
+}
+
 fn safe_mode(raw: &mut Fields) {
+    if let Some(Value::Object(tun)) = raw.get_mut("tun") {
+        remove_redirect(tun);
+    }
     for key in ["listeners", "tunnels"] {
         raw.insert(key.into(), json!([]));
     }
@@ -521,6 +534,12 @@ fn assemble(mut req: Request, trace: Option<&mut Fields>) -> Result<Value, Strin
             .ok_or("invalid tun")?
             .clone(),
     );
+    if !cfg!(target_os = "linux") {
+        remove_redirect(tun);
+    } else if tun.get("auto-redirect") != Some(&Value::Bool(true)) {
+        tun.remove("exclude-mac-address");
+        tun.remove("include-mac-address");
+    }
     for key in ["geodata-loader", "geo-auto-update", "geo-update-interval"] {
         raw.insert(
             key.into(),
@@ -694,6 +713,16 @@ mod tests {
             .unwrap_err(),
             "profile script failed"
         );
+    }
+
+    #[test]
+    fn subscriptions_cannot_turn_on_linux_firewall_rules() {
+        let input =
+            json!({"tun":{"auto-redirect":true,"exclude-mac-address":["02:00:00:00:00:01"]}});
+        let clean = source(input.as_object().unwrap().clone(), None, true).unwrap();
+        assert_eq!(clean["tun"], json!({}));
+        let trusted = source(input.as_object().unwrap().clone(), None, false).unwrap();
+        assert_eq!(trusted["tun"], input["tun"]);
     }
 
     #[test]
