@@ -1,6 +1,7 @@
 use md5::{Digest, Md5};
 
 pub mod activity;
+mod changes;
 mod cidr;
 pub mod indexing;
 pub mod lifecycle;
@@ -29,6 +30,7 @@ mod yaml;
 pub fn process_request(request: &str) -> Option<String> {
     let request: serde_json::Value = serde_json::from_str(request).ok()?;
     match request["op"].as_str()? {
+        "compare" => Some(changes::compare(&request).unwrap_or_default().to_string()),
         "keys" => Some(indexing::keys(&request).unwrap_or_default().to_string()),
         "label" => Some(indexing::label(&request)?.to_string()),
         "links" => Some(profile::links::edit(&request)?.to_string()),

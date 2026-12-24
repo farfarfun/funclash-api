@@ -107,7 +107,7 @@ pub fn commit(db: &Connection, input: &Value) -> Result<Value> {
         .unwrap_or_default();
     if &current != previous
         || db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM profiles WHERE id<>? AND (url=? OR label=?))",
+            "SELECT EXISTS(SELECT 1 FROM profiles WHERE id<>? AND ((url=? AND url<>'') OR label=?))",
             params![id, url, label],
             |r| r.get::<_, bool>(0),
         )?
