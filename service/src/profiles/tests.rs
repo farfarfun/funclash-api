@@ -163,6 +163,7 @@ async fn picks_survive_restart_and_invalid_refresh() -> Result<()> {
         [
             YAML.to_owned(),
             YAML.to_owned(),
+            YAML.replace("9020", "9030"),
             YAML.replace("MATCH,Backup", "MATCH,Missing"),
         ]
     })
@@ -238,6 +239,8 @@ async fn picks_survive_restart_and_invalid_refresh() -> Result<()> {
     changed.borrow_and_update();
     assert!(service.call("panel.setDnsOverrides", &dns).await.is_err());
     assert!(!changed.has_changed()?);
+    service.call("panel.updateSubscription", &id).await?;
+    assert_eq!(service.updates.borrow()["profiles"][0]["canRollback"], false);
     service.call("panel.updateSubscription", &id).await?;
     let before = fs::read(root.path().join("profiles.enc"))?;
     assert!(service.call("panel.updateSubscription", &id).await.is_err());

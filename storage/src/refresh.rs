@@ -125,8 +125,8 @@ impl Refreshes {
             });
         }
         let rollback = matches!(op, "stageRollback" | "commitRollback");
-        let unchanged = !rollback && args["notModified"] == true;
-        let staged = if unchanged {
+        let cached = !rollback && args["notModified"] == true;
+        let staged = if cached {
             if self
                 .validators
                 .get(&id)
@@ -166,7 +166,7 @@ impl Refreshes {
             let previous = row["lastUpdateDate"].as_i64().unwrap_or_default();
             let updated = now.max(previous.saturating_add(1));
             let mut quota = args["quota"].clone();
-            if unchanged && quota.is_null() {
+            if cached && quota.is_null() {
                 quota = row["subscriptionInfo"].clone();
             } else {
                 funclash_profile::updates::observe_quota(
@@ -179,12 +179,14 @@ impl Refreshes {
             (
                 json!(updated),
                 quota,
-                if unchanged { vec![] } else { snapshot(&file)? },
+                if cached { vec![] } else { snapshot(&file)? },
             )
         };
-        if fs::metadata(staged).map_err(|_| Error::InvalidQuery)?.len() == 0 {
+        let length = fs::metadata(staged).map_err(|_| Error::InvalidQuery)?.len();
+        if length == 0 {
             return Err(Error::InvalidQuery);
         }
+        let unchanged = cached || (length == bytes.len() as u64 && snapshot(staged)? == bytes);
         tx.execute(
             "UPDATE profiles SET last_update_date=?,subscription_info=? WHERE id=?",
             params![
@@ -212,6 +214,7 @@ impl Refreshes {
         tx.commit()?;
         files.commit();
         if unchanged {
+            self.validators.remove(&id);
             self.pending.remove(&id);
             if let Some(snapshot) = self
                 .history
@@ -240,7 +243,7 @@ impl Refreshes {
             }
             self.validators.insert(id, (saved.clone(), tag.to_owned()));
         }
-        if !bytes.is_empty() {
+        if !unchanged && !bytes.is_empty() {
             if self.history.len() >= HISTORY {
                 self.history.pop_front();
             }
@@ -308,21 +311,26 @@ mod tests {
             123
         );
         assert_eq!(fs::read(&path).unwrap(), b"new");
+        let identical = call(json!({"op":"commitRefresh","id":4,"ticket":call(json!({
+            "op":"beginRefresh","id":4,"url":"https://x","key":""})),
+            "staged":temp,"updated":124,"etag":"\"cache-v1\"","apply":true,
+            "quota":saved["result"]["profile"]["subscriptionInfo"]}));
+        assert_eq!(identical["result"]["apply"], "skip");
         fs::remove_file(&temp).unwrap();
         let start =
             json!({"op":"beginRefresh","id":4,"url":"https://x","key":"","conditional":true});
         let cache = call(start.clone());
         assert_eq!(cache["etag"], "\"cache-v1\"");
         let unchanged = call(json!({"op":"commitRefresh","id":4,"ticket":cache["ticket"],
-            "etag":cache["etag"],"notModified":true, "updated":124,"apply":true}));
+            "etag":cache["etag"],"notModified":true, "updated":125,"apply":true}));
         assert_eq!(unchanged["result"]["apply"], "skip");
         assert_eq!(
             unchanged["result"]["profile"]["subscriptionInfo"],
-            saved["result"]["profile"]["subscriptionInfo"]
+            identical["result"]["profile"]["subscriptionInfo"]
         );
         assert_eq!(fs::read(&path).unwrap(), b"new");
         let mut rollback =
-            json!({"op":"stageRollback","id":4,"staged":temp,"expected":124,"apply":true});
+            json!({"op":"stageRollback","id":4,"staged":temp,"expected":125,"apply":true});
         call(rollback.clone());
         assert_eq!(fs::read(&temp).unwrap(), b"old");
         rollback["op"] = json!("commitRollback");
