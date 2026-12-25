@@ -43,7 +43,25 @@ struct State {
     usage: traffic::Ledger,
 }
 
+impl Drop for State {
+    fn drop(&mut self) {
+        self.sample();
+    }
+}
+
 impl State {
+    fn sample(&mut self) -> Option<Value> {
+        self.listener.as_ref()?;
+        let engine = self.engine.as_ref()?;
+        let time = now() / 1000;
+        let totals = engine.traffic_by_outbound();
+        let counters = engine.traffic();
+        traffic::record(&mut self.history, time / 3600, &counters, &totals["proxy"]);
+        self.usage.tick(time, &totals);
+        engine.visit_usage(self.usage.enabled(), |row, bytes| self.usage.attribute(time, row, bytes));
+        Some(counters)
+    }
+
     async fn activate(&mut self, engine: Option<Engine>, running: bool) -> Result<()> {
         // A running listener keeps its event registry and byte counters on reload.
         let registry = if self.listener.is_some() { &self.engine } else { &engine };
@@ -72,8 +90,9 @@ impl State {
                 }
             }
         } else {
-            self.usage.flush();
+            self.sample();
             self.listener = None;
+            self.usage.flush();
         }
         self.logs = logs;
         self.activity = activity;
@@ -596,17 +615,8 @@ impl Service {
 
     async fn sample_once(&self) {
         let mut state = self.state.lock().await;
-        if state.listener.is_none() {
-            return;
-        }
-        let State { engine, history, activity, usage, .. } = &mut *state;
-        let Some(engine) = engine else { return };
-        let time = now() / 1000;
-        let totals = engine.traffic_by_outbound();
-        let counters = engine.traffic();
-        traffic::record(history, time / 3600, &counters, &totals["proxy"]);
-        usage.tick(time, &totals);
-        engine.visit_usage(usage.enabled(), |row, bytes| usage.attribute(time, row, bytes));
+        let Some(counters) = state.sample() else { return };
+        let State { engine: Some(engine), history, activity, .. } = &mut *state else { return };
         if self.traffic.receiver_count() == 0 {
             return;
         }

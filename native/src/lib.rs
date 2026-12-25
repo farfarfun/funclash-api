@@ -75,7 +75,29 @@ fn event(kind: &str, data: Value) -> Vec<u8> {
     Channel::Native.event(kind, data).to_string().into_bytes()
 }
 
+impl Drop for State {
+    fn drop(&mut self) {
+        self.stop_sampling();
+    }
+}
+
 impl State {
+    fn sample(&mut self) {
+        let Some(engine) = self.engine.as_ref().filter(|_| self.running.is_some()) else { return };
+        let Ok(now) = std::time::UNIX_EPOCH.elapsed() else { return };
+        let now = now.as_secs();
+        let totals = engine.traffic_by_outbound();
+        traffic::record(&mut self.history, now / 3600, &engine.traffic(), &totals["proxy"]);
+        self.usage.tick(now, &totals);
+        engine.visit_usage(self.usage.enabled(), |row, bytes| self.usage.attribute(now, row, bytes));
+    }
+
+    fn stop_sampling(&mut self) {
+        self.sample();
+        self.running = None;
+        self.usage.flush();
+    }
+
     fn home(&self) -> Result<&Path> {
         self.home.as_deref().context("not initialized")
     }
@@ -191,15 +213,7 @@ impl Core {
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 let Some(state) = weak.upgrade() else { break };
-                let mut state = state.lock().await;
-                let State { engine: Some(engine), running: Some(_), history, usage, .. } = &mut *state else {
-                    continue;
-                };
-                let Ok(now) = std::time::UNIX_EPOCH.elapsed() else { continue };
-                let totals = engine.traffic_by_outbound();
-                traffic::record(history, now.as_secs() / 3600, &engine.traffic(), &totals["proxy"]);
-                usage.tick(now.as_secs(), &totals);
-                engine.visit_usage(usage.enabled(), |row, bytes| usage.attribute(now.as_secs(), row, bytes));
+                state.lock().await.sample();
             }
         });
         let tx = self.tx.clone();
@@ -503,7 +517,7 @@ impl Core {
                     {
                         s.vpn = None;
                     }
-                    s.running = None;
+                    s.stop_sampling();
                     s.ranker = Default::default();
                     s.activity = None;
                     s.engine = None;
@@ -545,9 +559,8 @@ impl Core {
             "stopListener" => {
                 #[cfg(target_os = "linux")]
                 s.stop_tailnet();
-                s.usage.flush();
                 s.start_pending = false;
-                s.running = None;
+                s.stop_sampling();
                 if let Some(e) = &s.engine {
                     e.close_connections();
                 }

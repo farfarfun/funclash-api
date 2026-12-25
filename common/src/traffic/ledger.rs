@@ -20,6 +20,10 @@ pub struct Ledger {
     dirty: bool,
     last_write: u64,
     storage_error: bool,
+    damaged: Vec<(u64, PathBuf)>,
+    candidates: [HashMap<String, u64>; 4],
+    candidate_slot: u64,
+    last_prune: u64,
 }
 
 fn sum(row: &mut Value, field: &str, bytes: u64) {
@@ -87,42 +91,55 @@ impl Ledger {
             self.details = config["details"] == true;
         }
         let first = self.first(now);
-        for file in fs::read_dir(&self.path)? {
-            let file = file?;
-            let Some(day) = file
-                .file_name()
-                .to_str()
-                .and_then(|s| s.strip_suffix(".json"))
-                .and_then(|s| s.parse::<u64>().ok())
-            else {
-                continue;
-            };
-            if day < first / DAY || day > now / DAY {
-                fs::remove_file(file.path())?;
+        let entries = fs::read_dir(&self.path)?.collect::<std::io::Result<Vec<_>>>()?;
+        for file in entries {
+            let path = file.path();
+            let Some(name) = path.file_name().and_then(|v| v.to_str()) else { continue };
+            let Some((number, suffix)) = name.split_once('.') else { continue };
+            let Ok(day) = number.parse::<u64>() else { continue };
+            let damaged = suffix.strip_prefix("corrupt-").is_some_and(|s| s.parse::<u32>().is_ok());
+            if !damaged && suffix != "json" { continue; }
+            if day < first / DAY {
+                fs::remove_file(path)?;
                 continue;
             }
-            let Ok(Value::Array(rows)) = read(&file.path()) else {
+            if damaged {
+                self.damaged.push((day, path));
                 continue;
+            }
+            if day > now / DAY { continue; }
+            let valid = |rows: &[Value]| {
+                let mut times = std::collections::HashSet::new();
+                rows.len() <= 96 && rows.iter().all(|row| {
+                    row["time"].as_u64().is_some_and(|slot| {
+                        slot / DAY == day && slot % SLOT == 0 && times.insert(slot)
+                    }) && ["directUp", "directDown", "proxyUp", "proxyDown"].iter()
+                        .all(|&key| row.get(key).is_none_or(Value::is_u64))
+                })
             };
-            for mut row in rows.into_iter().take(96) {
-                let Some(slot) = row.get("time").and_then(Value::as_u64) else {
-                    continue;
-                };
-                if !row.is_object()
-                    || slot < first
-                    || slot > now
-                    || slot / DAY != day
-                    || slot % SLOT != 0
-                {
+            let rows = match read(&path) {
+                Ok(Value::Array(rows)) if valid(&rows) => rows,
+                _ => {
+                    let mut index = 0u32;
+                    let backup = loop {
+                        let candidate = self.path.join(format!("{day}.corrupt-{index}"));
+                        if !candidate.try_exists()? { break candidate; }
+                        index += 1;
+                    };
+                    fs::rename(path, &backup)?;
+                    self.damaged.push((day, backup));
                     continue;
                 }
+            };
+            for mut row in rows {
+                let slot = row["time"].as_u64().unwrap();
                 if !self.details || !row["rank"].is_object() {
                     row.as_object_mut().unwrap().remove("rank");
                 }
-                self.buckets.insert(slot, row);
+                if slot <= now { self.buckets.insert(slot, row); }
             }
         }
-        Ok(())
+        self.prune(now)
     }
 
     pub fn enabled(&self) -> bool {
@@ -133,7 +150,8 @@ impl Ledger {
     }
 
     fn first(&self, now: u64) -> u64 {
-        (now / DAY).saturating_sub(self.days.saturating_sub(1)) * DAY
+        // Include long local days when clocks move back, regardless of the viewer's time zone.
+        now.saturating_sub(self.days * DAY + 7200) / SLOT * SLOT
     }
 
     fn write_day(&self, day: u64) -> Result<()> {
@@ -166,14 +184,26 @@ impl Ledger {
 
     fn prune(&mut self, now: u64) -> Result<()> {
         let first = self.first(now);
+        self.remove_damaged_before(first / DAY)?;
         while let Some((&key, _)) = self.buckets.first_key_value() {
             if key >= first {
                 break;
             }
             let day = key / DAY;
-            self.buckets.retain(|&s, _| s / DAY != day);
+            self.buckets.retain(|&s, _| s / DAY != day || s >= first);
             self.write_day(day)?;
         }
+        self.last_prune = now / SLOT;
+        Ok(())
+    }
+
+    fn remove_damaged_before(&mut self, cutoff: u64) -> Result<()> {
+        for (day, file) in &self.damaged {
+            if *day < cutoff && file.try_exists()? {
+                fs::remove_file(file)?;
+            }
+        }
+        self.damaged.retain(|(day, _)| *day >= cutoff);
         Ok(())
     }
 
@@ -185,17 +215,13 @@ impl Ledger {
         let [pu, pd] = counters(&totals["proxy"]);
         let current = [up, down, pu, pd];
         let slot = now / SLOT * SLOT;
-        if self
-            .buckets
-            .last_key_value()
-            .is_some_and(|(&s, _)| s / DAY != now / DAY)
-        {
+        if self.last_prune != now / SLOT {
             self.flush();
             if self.prune(now).is_err() {
                 self.storage_error = true;
             }
         }
-        if current != self.last {
+        if current != self.last || !self.buckets.contains_key(&slot) {
             let row = self
                 .buckets
                 .entry(slot)
@@ -224,6 +250,10 @@ impl Ledger {
             return;
         }
         let slot = now / SLOT * SLOT;
+        if self.candidate_slot != slot {
+            self.candidate_slot = slot;
+            self.candidates.iter_mut().for_each(HashMap::clear);
+        }
         let row = self
             .buckets
             .entry(slot)
@@ -242,7 +272,7 @@ impl Ledger {
                 .and_then(|v| v.last())
                 .and_then(Value::as_str),
         ];
-        for (dim, label) in DIMS.into_iter().zip(keys) {
+        for ((dim, label), waiting) in DIMS.into_iter().zip(keys).zip(&mut self.candidates) {
             let Some(key) = label
                 .filter(|s| !s.is_empty() && s.len() <= 96 && !s.chars().any(char::is_control))
             else {
@@ -253,16 +283,24 @@ impl Ledger {
             }
             let rank = &mut row["rank"][dim];
             let map = rank.as_object_mut().unwrap();
+            let mut bytes = bytes;
             if map.len() >= 24 && !map.contains_key(key) {
-                let Some((min, _)) = map
-                    .iter()
-                    .min_by_key(|(_, v)| v.as_u64().unwrap_or(0))
-                    .filter(|(_, v)| v.as_u64().unwrap_or(0) < bytes)
-                else {
-                    continue;
+                bytes = bytes.saturating_add(waiting.remove(key).unwrap_or_default());
+                let (smallest, previous) = map.iter().min_by_key(|(_, v)| v.as_u64().unwrap_or(0)).unwrap();
+                let previous = previous.as_u64().unwrap_or(0);
+                let (name, amount) = if bytes > previous {
+                    let name = smallest.clone();
+                    map.remove(&name);
+                    (name, previous)
+                } else {
+                    (key.to_owned(), bytes)
                 };
-                let key = min.clone();
-                map.remove(&key);
+                if waiting.len() >= 64 {
+                    let min = waiting.iter().min_by_key(|(_, v)| **v).unwrap().0.clone();
+                    waiting.remove(&min);
+                }
+                waiting.insert(name, amount);
+                if bytes <= previous { continue; }
             }
             sum(rank, key, bytes);
         }
@@ -285,10 +323,15 @@ impl Ledger {
             "settings",
             &json!({"days":days,"details":details}),
         )?;
+        let disabling = self.details && !details;
         self.days = days;
         self.details = details;
         self.prune(now)?;
         if clear || !details {
+            self.candidates.iter_mut().for_each(HashMap::clear);
+            if clear || disabling {
+                self.remove_damaged_before(u64::MAX)?;
+            }
             let days: std::collections::BTreeSet<_> =
                 self.buckets.keys().map(|t| t / DAY).collect();
             if clear {
@@ -336,10 +379,17 @@ impl Ledger {
         let mut rows = Vec::new();
         let (mut up, mut down, mut proxy) = (0u64, 0u64, 0u64);
         let mut captured = false;
+        let mut first = None;
+        let mut last = None;
         for pair in edges.windows(2) {
             let selected = focus.is_none_or(|t| t == pair[0]);
             let mut total = 0u64;
-            for (_, row) in self.buckets.range(pair[0]..pair[1]) {
+            let mut recorded = false;
+            let damaged = self.damaged.iter().any(|(day, _)| (pair[0] / DAY..=(pair[1] - 1) / DAY).contains(day));
+            for (&slot, row) in self.buckets.range(pair[0]..pair[1]) {
+                recorded = true;
+                first.get_or_insert(slot);
+                last = Some(slot);
                 let [du, dd, pu, pd] = ["directUp", "directDown", "proxyUp", "proxyDown"]
                     .map(|key| row[key].as_u64().unwrap_or(0));
                 let (u, d) = (du.saturating_add(pu), dd.saturating_add(pd));
@@ -353,7 +403,7 @@ impl Ledger {
                 if !self.details {
                     continue;
                 }
-                captured |= row["rank"].is_object();
+                captured |= row["rank"][dim].is_object();
                 if let Some(map) = row["rank"][dim].as_object() {
                     for (name, n) in map {
                         let bytes = ranks.entry(name).or_default();
@@ -361,7 +411,7 @@ impl Ledger {
                     }
                 }
             }
-            rows.push(json!({"time":pair[0],"total":total}));
+            rows.push(json!({"time":pair[0],"total":total,"recorded":recorded,"damaged":damaged}));
         }
         let mut ranks: Vec<_> = ranks.into_iter().collect();
         ranks.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
@@ -383,7 +433,7 @@ impl Ledger {
         }
         Ok(
             json!({"version":1,"days":self.days,"details":self.details,"captured":captured,
-            "storageError":self.storage_error,"rows":rows,"up":up,"down":down,"proxy":proxy,"direct":total.saturating_sub(proxy),
+            "storageError":self.storage_error,"first":first,"last":last,"rows":rows,"up":up,"down":down,"proxy":proxy,"direct":total.saturating_sub(proxy),
             "leaders":leaders,"other":other,"unknown":left}),
         )
     }
@@ -401,6 +451,40 @@ mod tests {
 
     fn usage(up: u64, down: u64) -> Value {
         json!({"direct":{"upTotal":up},"proxy":{"downTotal":down}})
+    }
+
+    #[test]
+    fn local_midnight_repeated_small_samples_and_corrupt_days() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("fc-local-{}", std::process::id()));
+        let start = 10 * DAY - 8 * 3600;
+        let mut ledger = Ledger::open(&root, start);
+        ledger.configure(start, &json!({"days":1,"details":true}))?;
+        ledger.tick(start, &usage(24_000, 6_000));
+        for i in 0..24 {
+            ledger.attribute(start, &json!({"metadata":{"host":i.to_string()}}), 1000);
+        }
+        for _ in 0..60 {
+            ledger.attribute(start, &json!({"metadata":{"host":"frequent"}}), 100);
+        }
+        ledger.tick(10 * DAY, &usage(24_000, 6_000));
+        let query = json!({"dimension":"domain","bounds":[start,10*DAY,11*DAY]});
+        let report = ledger.report(&query)?;
+        assert_eq!(report["leaders"][0], json!({"name":"frequent","bytes":6000}));
+        assert_eq!(report["rows"][0]["total"], 30000);
+        assert_eq!(report["rows"][1]["recorded"], true);
+        drop(ledger);
+        let dir = root.join("traffic-v1");
+        fs::write(dir.join("9.json"), b"{")?;
+        let mut ledger = Ledger::open(&root, 10 * DAY + 1);
+        let report = ledger.report(&query)?;
+        assert_eq!(report["rows"][0]["damaged"], true);
+        assert_eq!(report["rows"][0]["recorded"], false);
+        assert_eq!(fs::read(dir.join("9.corrupt-0"))?, b"{");
+        ledger.configure(10 * DAY + 1, &json!({"days":1,"details":false,"clear":true}))?;
+        assert!(!dir.join("9.corrupt-0").exists());
+        drop(ledger);
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]
@@ -443,7 +527,7 @@ mod tests {
         ledger.configure(start, &json!({"details":false,"days":1}))?;
         drop(ledger);
         let dir = root.join("traffic-v1");
-        assert!(!dir.join("4.json").exists());
+        assert!(dir.join("4.json").exists());
         assert!(!fs::read_to_string(dir.join("5.json"))?.contains("private.example"));
         let mut ledger = Ledger::open(&root, start + 70);
         ledger.configure(start, &json!({"details":false,"days":1,"clear":true}))?;

@@ -46,7 +46,7 @@ impl Core {
         }
         let raw = state.config.clone();
         let picks = state.picks.clone();
-        state.running = None;
+        state.stop_sampling();
         state.start_pending = true;
         state.vpn = Some(Vpn {
             fd,
@@ -65,7 +65,7 @@ impl Core {
     pub async fn stop_tun(&self) {
         let mut state = self.state.lock().await;
         if state.vpn.take().is_some() {
-            state.running = None;
+            state.stop_sampling();
             state.start_pending = false;
             if let Some(engine) = &state.engine {
                 engine.close_connections();

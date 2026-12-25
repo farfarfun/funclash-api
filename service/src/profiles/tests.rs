@@ -865,7 +865,12 @@ async fn vpn_fd_handles_dns_reload_and_stop() -> Result<()> {
         let rows = service.call("getTotalTraffic", &json!({"history":proxy})).await?;
         assert!(!rows.as_array().unwrap().is_empty());
     }
+    service.call("panel.trafficSettings", &json!({"clear":true,"days":1,"details":false})).await?;
+    let time = now() / 1000;
+    let query = json!({"bounds":[time-900,time+900],"dimension":"domain"});
+    assert_eq!(service.call("panel.trafficReport", &query).await?["rows"][0]["recorded"], false);
     service.call("panel.setRunning", &json!(false)).await?;
+    assert_eq!(service.call("panel.trafficReport", &query).await?["rows"][0]["recorded"], true);
     service.vpn_network_changed().await;
     timeout(Duration::from_secs(1), service.vpn_ended()).await?;
     let restored = Profiles::load(&root, key).await?;
