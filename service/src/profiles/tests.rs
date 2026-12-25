@@ -572,6 +572,9 @@ async fn conditional_refresh_reuses_cached_payload_without_reloading_or_leaking_
             ),
             ("/profile", true, "root", ""),
             ("/profile/nodes", true, "nodes", ""),
+            ("/profile/nodes", true, "nodes", ""),
+            ("/profile", true, "root", ""),
+            ("/profile/nodes", true, "nodes", "socks5://127.0.0.1:9030#New"),
             ("/profile", true, "root", body.as_str()),
             ("/profile/nodes", true, "nodes", ""),
             ("/different", false, "root", ""),
@@ -604,8 +607,11 @@ async fn conditional_refresh_reuses_cached_payload_without_reloading_or_leaking_
     next.refresh_provider(&args).await?;
     assert!(old.same_config(&next));
     assert!(next.refresh_provider(&args).await.is_err());
-    let full = Profile::fetch(&client, &url, "test", Some(&next)).await?;
-    assert!(old.same_config(&full));
+    let changed = Profile::fetch(&client, &url, "test", Some(&next)).await?;
+    assert!(!old.same_config(&changed));
+    assert!(changed.routing.to_string().contains("New"));
+    let full = Profile::fetch(&client, &url, "test", Some(&changed)).await?;
+    assert!(changed.same_config(&full));
     assert!(!next.summary().to_string().contains("etag"));
     assert!(
         Profile::fetch(

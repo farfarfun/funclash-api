@@ -67,6 +67,11 @@ fn append(out: &mut Vec<String>, bits: u32, mut start: u128, end: u128) {
 }
 
 pub fn subtract(input: &Value) -> Value {
+    if input["whole"] == true && ["include", "exclude"].iter().any(|&key| {
+        input[key].as_array().into_iter().flatten().any(|v| v.as_str().and_then(parse).is_none())
+    }) {
+        return json!([]);
+    }
     let mut out = Vec::new();
     for bits in [32, 128] {
         let mut include = merge(&input["include"], bits);
@@ -99,6 +104,7 @@ mod tests {
     use super::*;
     #[test]
     fn covers_both_address_spaces_without_wrapping() {
+        assert_eq!(subtract(&json!({"whole":true,"include":["bad"]})), json!([]));
         assert_eq!(
             subtract(&json!({"whole":true})),
             json!(["0.0.0.0/0", "::/0"])

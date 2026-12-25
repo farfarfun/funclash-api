@@ -65,6 +65,32 @@ fn snapshot(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn identical(file: &Path, staged: &Path, length: u64, snapshot_bytes: &[u8]) -> Result<bool> {
+    if length <= MAX_SNAPSHOT {
+        return Ok(length == snapshot_bytes.len() as u64 && snapshot(staged)? == snapshot_bytes);
+    }
+    if !snapshot_bytes.is_empty() || !file.try_exists().map_err(|_| Error::InvalidQuery)? {
+        return Ok(false);
+    }
+    let mut original = File::open(file).map_err(|_| Error::InvalidQuery)?;
+    if original.metadata().map_err(|_| Error::InvalidQuery)?.len() != length {
+        return Ok(false);
+    }
+    let mut candidate = File::open(staged).map_err(|_| Error::InvalidQuery)?;
+    let (mut a, mut b) = ([0; 16384], [0; 16384]);
+    let mut left = length;
+    while left > 0 {
+        let n = left.min(a.len() as u64) as usize;
+        original.read_exact(&mut a[..n]).map_err(|_| Error::InvalidQuery)?;
+        candidate.read_exact(&mut b[..n]).map_err(|_| Error::InvalidQuery)?;
+        if a[..n] != b[..n] {
+            return Ok(false);
+        }
+        left -= n as u64;
+    }
+    Ok(true)
+}
+
 impl Refreshes {
     pub fn invalidate(&mut self, id: Option<i64>) {
         self.validators
@@ -186,7 +212,7 @@ impl Refreshes {
         if length == 0 {
             return Err(Error::InvalidQuery);
         }
-        let unchanged = cached || (length == bytes.len() as u64 && snapshot(staged)? == bytes);
+        let unchanged = cached || (!rollback && identical(&file, staged, length, &bytes)?);
         tx.execute(
             "UPDATE profiles SET last_update_date=?,subscription_info=? WHERE id=?",
             params![
@@ -341,7 +367,21 @@ mod tests {
         assert!(result["result"]["profile"]["lastUpdateDate"].is_null());
         assert_eq!(fs::read(&path).unwrap(), b"old");
         assert!(store.request(&rollback.to_string()).is_err());
-        assert!(call(start)["etag"].is_null());
+        assert!(call(start.clone())["etag"].is_null());
+        fs::write(&temp, vec![b'x'; MAX_SNAPSHOT as usize + 1]).unwrap();
+        for (time, apply) in [(126, "reload"), (127, "skip")] {
+            let result = call(json!({"op":"commitRefresh","id":4,"staged":temp,"updated":time,
+                "ticket":call(start.clone())["ticket"],"active":4,"apply":true}));
+            assert_eq!(result["result"]["apply"], apply);
+            assert_eq!(result["result"]["history"], json!([4]));
+        }
+        let previous = call(json!({"op":"listProfiles"}))[0].clone();
+        let mut edited = previous.clone();
+        edited["label"] = json!("renamed");
+        call(json!({"op":"saveSubscription","profile":edited,"previous":previous}));
+        fs::remove_file(&temp).unwrap();
+        call(json!({"op":"stageRollback","id":4,"staged":temp,"expected":127}));
+        assert_eq!(fs::read(&temp).unwrap(), b"old");
         drop(store);
         fs::remove_dir_all(root).unwrap();
     }

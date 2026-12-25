@@ -100,11 +100,11 @@ impl Store {
             match operation.action {
                 "restore" => self.1.lock().unwrap().invalidate(None),
                 "deleteSubscription" => self.1.lock().unwrap().invalidate(command["id"].as_i64()),
-                "saveSubscription" => self
-                    .1
-                    .lock()
-                    .unwrap()
-                    .invalidate(command["profile"]["id"].as_i64()),
+                "saveSubscription" if !command["staged"].is_null()
+                    || ["url", "ageSecretKey"].iter().any(|&key| {
+                        command["previous"][key].as_str().unwrap_or_default()
+                            != command["profile"][key].as_str().unwrap_or_default()
+                    }) => self.1.lock().unwrap().invalidate(command["profile"]["id"].as_i64()),
                 _ => {}
             }
             if matches!(

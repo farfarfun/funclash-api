@@ -252,7 +252,7 @@ pub(super) fn network_state(
     tun: bool,
     args: &Value,
 ) -> Result<Value> {
-    use std::net::{Ipv4Addr, TcpListener, UdpSocket};
+    use std::net::{IpAddr, Ipv4Addr, TcpListener};
     let port = args["port"]
         .as_u64()
         .and_then(|n| u16::try_from(n).ok())
@@ -262,9 +262,26 @@ pub(super) fn network_state(
     let busy = if bound == Some(port.into()) {
         false
     } else {
-        let addr = (Ipv4Addr::LOCALHOST, port);
-        let occupied = |err: std::io::Error| err.kind() == std::io::ErrorKind::AddrInUse;
-        TcpListener::bind(addr).is_err_and(occupied) || UdpSocket::bind(addr).is_err_and(occupied)
+        let lan = args["allow-lan"].as_bool().unwrap_or(config["allow-lan"] == true);
+        let ip = if !lan {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        } else {
+            match config["bind-address"].as_str() {
+                None | Some("*") => IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+                Some(bind) => bind.trim_matches(['[', ']']).parse().context("invalid bind address")?,
+            }
+        };
+        let wildcard = lan && config["bind-address"].as_str().is_none_or(|bind| bind == "*");
+        let is_busy = |ip| match TcpListener::bind((ip, port)) {
+            Ok(_) => Ok(false),
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => Ok(true),
+            Err(err) => Err(err),
+        };
+        if wildcard {
+            is_busy(ip).unwrap_or(false) || is_busy(IpAddr::V4(Ipv4Addr::UNSPECIFIED))?
+        } else {
+            is_busy(ip)?
+        }
     };
     let overlap = if args["vpn"] == true {
         let addresses =
@@ -416,6 +433,9 @@ mod tests {
     #[test]
     fn network_review_distinguishes_own_listener_from_conflicts_without_exposing_config()
     -> Result<()> {
+        let udp = std::net::UdpSocket::bind(("127.0.0.1", 0))?;
+        let port = udp.local_addr()?.port();
+        assert_eq!(network_state(&json!({}), false, false, &json!({"port":port}))?["portBusy"], false);
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
         let port = listener.local_addr()?.port();
         let config = json!({"mixed-port":port, "secret":"private", "dns":{

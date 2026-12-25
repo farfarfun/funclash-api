@@ -211,7 +211,10 @@ pub(super) fn command(dir: &Path, api: i32, args: Value) -> Result<Value> {
             let port: u16 = serde_json::from_value(args["port"].clone()).context("invalid_port")?;
             ensure!(port >= 1024, "invalid_port");
             if args["action"] == "checkPort" {
-                return Ok(json!({"port":port,"available":available(port)}));
+                let free = available(port);
+                let own = !free && control::request(&dir.join("service"), &json!({"action":"summary"}))
+                    .is_ok_and(|summary| summary["port"] == port);
+                return Ok(json!({"port":port,"available":free || own, "own":own}));
             }
             let next = (port..=port.saturating_add(100))
                 .skip(1)

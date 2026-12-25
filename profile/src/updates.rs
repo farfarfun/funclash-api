@@ -59,6 +59,7 @@ pub fn observe_quota(quota: &mut Value, earlier: &Value, previous_at: u64, now: 
     let expires = quota["expire"].as_u64().unwrap_or_default();
     let mut sample = json!({"at":now,"baseAt":now,"baseUsed":used});
     let last = &earlier["sample"];
+    let previous_at = last["at"].as_u64().unwrap_or(previous_at);
     let base = last["baseAt"].as_u64().unwrap_or(previous_at);
     let base_used = last["baseUsed"].as_u64().unwrap_or(previous);
     let same = earlier["total"] == total
@@ -174,6 +175,10 @@ mod tests {
         before["expire"] = stale["expire"].clone();
         observe_quota(&mut stale, &before, 1000, 4 * 86_400);
         assert!(stale["sample"]["estimate"].is_null());
+        before["sample"] = json!({"at":1000,"baseAt":1000,"baseUsed":0});
+        observe_quota(&mut stale, &before, 8 * 86_400, 9 * 86_400);
+        assert!(stale["sample"]["estimate"].is_null());
+        assert_eq!(stale["sample"]["baseAt"], 9 * 86_400);
     }
 
     #[test]

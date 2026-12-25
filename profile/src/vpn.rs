@@ -25,6 +25,14 @@ impl Default for Addresses {
 
 impl Addresses {
     pub fn validate(&self, dual: bool, dns: &Value, exclude: &Value) -> Result<(), &'static str> {
+        self.check(dual, Some(dns), exclude)
+    }
+
+    pub fn validate_base(&self, dual: bool, exclude: &Value) -> Result<(), &'static str> {
+        self.check(dual, None, exclude)
+    }
+
+    fn check(&self, dual: bool, dns: Option<&Value>, exclude: &Value) -> Result<(), &'static str> {
         let v4 = u128::from(u32::from(self.ipv4));
         let v6 = u128::from(self.ipv6);
         if !(self.ipv4.is_private() || matches!(self.ipv4.octets(), [198, 18 | 19, ..]))
@@ -54,6 +62,7 @@ impl Addresses {
                 return Err("vpn_route_overlap");
             }
         }
+        let Some(dns) = dns else { return Ok(()) };
         if dns["enable"] != false && dns["enhanced-mode"].as_str().is_none_or(|s| s == "fake-ip") {
             for range in [
                 dns["fake-ip-range"].as_str().unwrap_or("198.18.0.1/16"),
@@ -83,7 +92,7 @@ impl Addresses {
 
 pub(crate) fn plan(input: &Value) -> Value {
     let dual = input["dual"].as_bool().unwrap_or(false);
-    let validate = |a: &Addresses| a.validate(dual, &input["dns"], &input["exclude"]);
+    let validate = |a: &Addresses| a.check(dual, input.get("dns"), &input["exclude"]);
     let addresses: Result<Addresses, _> = serde_json::from_value(input["addresses"].clone());
     let error = match addresses {
         Ok(a) => match validate(&a) {
@@ -115,6 +124,8 @@ mod tests {
         assert_eq!(plan(&input)["addresses"]["dns4"], "198.18.0.2");
         input["addresses"] = json!({"ipv4":"198.18.1.1","dns4":"198.18.1.2"});
         assert_eq!(plan(&input)["error"], "vpn_fake_overlap");
+        assert!(plan(&json!({"addresses":input["addresses"]}))["error"].is_null());
+        assert!(plan(&json!({"addresses":input["addresses"],"dns":{"enhanced-mode":"redir-host"}}))["error"].is_null());
         input["addresses"] = plan(&input)["suggestion"].clone();
         input["exclude"] = json!(["198.18.0.0/15"]);
         assert_eq!(plan(&input)["error"], "vpn_route_overlap");

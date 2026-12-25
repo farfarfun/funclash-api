@@ -181,6 +181,11 @@ impl Profile {
                 {
                     unchanged.quota = Some(funclash_common::subscription::quota(header));
                 }
+                if let Some(sources) = unchanged.providers().as_array() {
+                    for args in sources {
+                        unchanged.refresh_provider(args).await?;
+                    }
+                }
                 return Ok(unchanged);
             }
             if response.status().is_redirection() {

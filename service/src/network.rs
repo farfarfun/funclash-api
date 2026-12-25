@@ -29,18 +29,12 @@ impl Network {
         ensure!(self.port >= 1024, "invalid_port");
         ensure!((1280..=9000).contains(&self.mtu), "invalid_mtu");
         self.addresses
-            .validate(self.ipv6, &Value::Null, &Value::Null)
+            .validate_base(self.ipv6, &Value::Null)
             .map_err(anyhow::Error::msg)
     }
 
     pub(crate) fn apply(&self, config: &mut Value) -> Result<()> {
-        self.addresses
-            .validate(
-                self.ipv6,
-                &config["dns"],
-                &config["tun"]["route-exclude-address"],
-            )
-            .map_err(anyhow::Error::msg)?;
+        let exclude = config["tun"]["route-exclude-address"].clone();
         let targets = match (self.dns_hijack, self.ipv6) {
             (false, _) => self.addresses.targets(self.ipv6),
             (true, false) => vec!["0.0.0.0:53".into()],
@@ -58,7 +52,8 @@ impl Network {
             dns.insert("ipv6".into(), json!(false));
         }
         dns.entry("fake-ip-range").or_insert(json!("198.18.0.1/16"));
-        Ok(())
+        self.addresses.validate(self.ipv6, &config["dns"], &exclude)
+            .map_err(anyhow::Error::msg)
     }
 }
 

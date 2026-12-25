@@ -86,7 +86,7 @@ impl Service {
                 let seconds = now().saturating_sub(state.data.started.unwrap_or_else(now)) / 1000;
                 let traffic = engine.traffic();
                 Ok(
-                    json!({"profile":profile.label,"mode":state.data.mode,"group":group,"node":node,
+                    json!({"port":self.port,"profile":profile.label,"mode":state.data.mode,"group":group,"node":node,
                     "uptime":format!("{:02}:{:02}:{:02}",seconds/3600,seconds/60%60,seconds%60),
                     "up":traffic["upTotal"],"down":traffic["downTotal"],"count":engine.connection_count()}),
                 )
