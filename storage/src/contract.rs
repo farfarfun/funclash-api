@@ -40,6 +40,7 @@ impl Command {
             | "commitRollback" => ("refresh", "Profiles"),
             "readSubscriptionPolicy" => ("readSubscriptionPolicy", ""),
             "editSubscriptionPolicy" => ("editSubscriptionPolicy", "*"),
+            "draftFile" => ("draftFile", ""),
             "draftSubscription" => ("draftSubscription", ""),
             "activateSubscription" => ("activateSubscription", "CurrentProfile"),
             "deleteSubscription" => ("deleteSubscription", "*"),
@@ -105,6 +106,7 @@ impl Command {
             "revision"
                 | "readSubscriptionPolicy"
                 | "preview"
+                | "draftFile"
                 | "draftSubscription"
                 | "query"
                 | "ids"

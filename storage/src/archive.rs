@@ -119,7 +119,7 @@ pub(crate) fn valid_id(id: &str) -> bool {
             .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
 }
 
-fn allowed(name: &str) -> bool {
+pub(crate) fn allowed(name: &str) -> bool {
     match name {
         CONFIG | DB => true,
         _ if name.starts_with("profiles/") => name[9..].strip_suffix(".yaml").is_some_and(valid_id),

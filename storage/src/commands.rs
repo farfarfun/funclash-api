@@ -27,6 +27,7 @@ pub fn read(db: &Connection, command: &crate::contract::Command, args: &Value) -
     match command.action {
         "readSubscriptionPolicy" => crate::panel::policy(db, args, false),
         "revision" => Ok(revision(db)?.into()),
+        "draftFile" => crate::subscriptions::draft_file(db, number(args, "id")?, args["text"] == true),
         "draftSubscription" => crate::subscriptions::draft(db, args),
         "preview" => crate::recovery::preview(db, args),
         "query" => rows::query(

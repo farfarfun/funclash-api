@@ -85,16 +85,25 @@ impl Store {
             let result =
                 commands::write(&tx, &operation, command).map_err(|_| "cannot save local data")?;
             let mut files = recovery::Replacements::default();
-            if matches!(command["op"].as_str(), Some("restore" | "import")) {
-                files
-                    .apply(command)
-                    .map_err(|_| "cannot install backup files")?;
+            match command["op"].as_str() {
+                Some("restore" | "import") if !command["staging"].is_null() => {
+                    files = recovery::Replacements::begin(&tx).map_err(|_| "cannot prepare file recovery")?;
+                    files.apply(command).map_err(|_| "cannot install backup files")?;
+                }
+                Some("saveSubscription") if !command["staged"].is_null() => {
+                    files = recovery::Replacements::begin(&tx).map_err(|_| "cannot prepare file recovery")?;
+                    files.install_subscription(command).map_err(|_| "cannot install subscription")?;
+                }
+                _ => {}
             }
-            if command["op"] == "saveSubscription" && !command["staged"].is_null() {
-                files
-                    .install_subscription(command)
-                    .map_err(|_| "cannot install subscription")?;
+            if let Some(expected) = command.get("fileRevision") {
+                let id = command["profile"]["id"].as_i64().ok_or("invalid profile")?;
+                let file = subscriptions::draft_file(&tx, id, false).map_err(|_| "cannot read subscription")?;
+                if expected != &file["revision"] {
+                    return Ok(serde_json::json!({"changes":[],"result":null}).to_string());
+                }
             }
+            files.publish().map_err(|_| "cannot publish files")?;
             tx.commit().map_err(|_| "cannot commit local data")?;
             files.commit();
             match operation.action {

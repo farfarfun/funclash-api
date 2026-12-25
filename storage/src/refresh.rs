@@ -223,12 +223,14 @@ impl Refreshes {
         )?;
         let mut files = Replacements::default();
         if !unchanged {
+            files = Replacements::begin(&tx)?;
             files
                 .install_subscription(
                     &json!({"profile":{"id":id},"home":home,"staged":staged,"previous":true}),
                 )
                 .map_err(|_| Error::InvalidQuery)?;
         }
+        files.publish().map_err(|_| Error::InvalidQuery)?;
         let old_updated = row["lastUpdateDate"].take();
         let old_quota = row["subscriptionInfo"].take();
         row["lastUpdateDate"] = updated;
@@ -382,6 +384,13 @@ mod tests {
         fs::remove_file(&temp).unwrap();
         call(json!({"op":"stageRollback","id":4,"staged":temp,"expected":127}));
         assert_eq!(fs::read(&temp).unwrap(), b"old");
+        let draft = call(json!({"op":"draftFile","id":4,"text":false}));
+        fs::write(&path, "external").unwrap();
+        let previous = call(json!({"op":"listProfiles"}))[0].clone();
+        let result = call(json!({"op":"saveSubscription","profile":previous,"previous":previous,
+            "home":root,"staged":temp,"fileRevision":draft["revision"]}));
+        assert!(result["result"].is_null());
+        assert_eq!(fs::read(&path).unwrap(), b"external");
         drop(store);
         fs::remove_dir_all(root).unwrap();
     }

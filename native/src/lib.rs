@@ -284,15 +284,7 @@ impl Core {
         self.apply_for(s, config, selected, staged, profile).await
     }
 
-    async fn apply_for(
-        &self,
-        s: &mut State,
-        config: Value,
-        selected: &Value,
-        staged: bool,
-        profile: Option<i64>,
-    ) -> Result<()> {
-        let mut effective = config.clone();
+    fn effective(s: &State, mut effective: Value) -> Result<(Value, bool)> {
         #[cfg(target_os = "android")]
         android::configure(&mut effective, s.vpn.as_ref())?;
         files::normalize(&mut effective)?;
@@ -309,8 +301,11 @@ impl Core {
                 }
             }
         }
-        let home = s.home()?.to_owned();
-        let engine = tokio::task::spawn_blocking(move || {
+        Ok((effective, uses_system_dns))
+    }
+
+    async fn load_engine(home: PathBuf, effective: Value) -> Result<Engine> {
+        tokio::task::spawn_blocking(move || {
             let mut options = LoadOptions {
                 directory: Some(home.clone()),
                 download_geo: true,
@@ -330,7 +325,19 @@ impl Core {
                 result => result,
             }
         })
-        .await??;
+        .await?
+    }
+
+    async fn apply_for(
+        &self,
+        s: &mut State,
+        config: Value,
+        selected: &Value,
+        staged: bool,
+        profile: Option<i64>,
+    ) -> Result<()> {
+        let (effective, uses_system_dns) = Self::effective(s, config.clone())?;
+        let engine = Self::load_engine(s.home()?.to_owned(), effective).await?;
         #[cfg(target_os = "linux")]
         if let Some(session) = &s.tailnet && profile == s.profile_id {
             ensure!(!tailnet::conflicts(&config), "Disconnect Tailscale before changing network settings");
@@ -384,6 +391,17 @@ impl Core {
     }
 
     async fn invoke(&self, seq: u64, method: &str, a: &Value) -> Result<Value> {
+        if method == "validateConfig" && a["runtime"] == true {
+            let path = PathBuf::from(string(&a["path"])?);
+            let config = tokio::task::spawn_blocking(move || files::read_config(&path)).await??;
+            let state = self.state.lock().await;
+            let home = state.home()?.to_owned();
+            let (mut effective, _) = Self::effective(&state, config)?;
+            drop(state);
+            effective["profile"] = json!({"store-selected":false,"store-fake-ip":false});
+            Self::load_engine(home, effective).await?;
+            return Ok(json!(""));
+        }
         if matches!(
             method,
             "getConfig"

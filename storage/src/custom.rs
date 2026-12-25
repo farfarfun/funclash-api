@@ -107,7 +107,7 @@ impl Draft {
             sequence += 1;
             sequence
         };
-        let mut files = Replacements::default();
+        let mut files = Replacements::begin(&tx)?;
         let mut jobs = vec![];
         let now = tx.query_row("SELECT unixepoch()", [], |row| row.get::<_, i64>(0))?;
         for (kind, table) in [
@@ -216,6 +216,7 @@ impl Draft {
         {
             return Err(Error::InvalidQuery);
         }
+        files.publish().map_err(|_| Error::InvalidQuery)?;
         tx.commit()?;
         files.commit();
         Ok(Value::Array(jobs))

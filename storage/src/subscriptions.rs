@@ -96,6 +96,20 @@ pub fn apply_settings(profile: &mut Value, settings: &Value, url: Url) -> Result
     Ok(())
 }
 
+pub fn draft_file(db: &Connection, id: i64, text: bool) -> Result<Value> {
+    let home = std::path::Path::new(db.path().ok_or(Error::InvalidQuery)?)
+        .parent().ok_or(Error::InvalidQuery)?;
+    let path = home.join(format!("profiles/{id}.yaml"));
+    let data = match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() => std::fs::read(path).map_err(|_| Error::InvalidQuery)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(json!({"revision":"missing","text":""})),
+        _ => return Err(Error::InvalidQuery),
+    };
+    let revision = funclash_profile::digest(&data);
+    let content = if text { std::str::from_utf8(&data).map_err(|_| Error::InvalidQuery)? } else { "" };
+    Ok(json!({"revision":revision,"text":content}))
+}
+
 pub fn commit(db: &Connection, input: &Value) -> Result<Value> {
     let profile = &input["profile"];
     let previous = &input["previous"];

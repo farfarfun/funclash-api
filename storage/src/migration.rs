@@ -217,7 +217,9 @@ pub fn migrate(db: &mut Connection) -> Result<()> {
         }
     }
     tx.execute_batch("CREATE TABLE IF NOT EXISTS subscription_state(slot INTEGER PRIMARY KEY CHECK(slot=1),active INTEGER);
-        CREATE TABLE IF NOT EXISTS pending_cleanup(id INTEGER PRIMARY KEY)")?;
+        CREATE TABLE IF NOT EXISTS pending_cleanup(id INTEGER PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS file_commit(slot INTEGER PRIMARY KEY CHECK(slot=1),token TEXT NOT NULL)")?;
+    crate::recovery::recover(&tx)?;
     if version != VERSION {
         tx.pragma_update(None, "user_version", VERSION)?;
     }

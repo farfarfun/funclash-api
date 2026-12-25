@@ -439,6 +439,21 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn candidate_rejects_bad_endpoint_without_replacing_active_config() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("candidate.yaml");
+        let core = Core::new(tokio::sync::mpsc::channel(4).0);
+        core.call("initClash", &json!({"home-dir":root.path()})).await?;
+        let input = json!({"path":path,"runtime":true});
+        fs::write(&path, "proxies: [{name: p, type: socks5, server: example.org, port: 0}]")?;
+        assert!(core.call("validateConfig", &input).await.is_err());
+        fs::write(&path, "rules: ['MATCH,DIRECT']")?;
+        assert_eq!(core.call("validateConfig", &input).await?, "");
+        assert!(core.state.lock().await.engine.is_none());
+        Ok(())
+    }
+
     #[test]
     fn only_pre_script_input_can_defer_validation() -> Result<()> {
         let file = tempfile::NamedTempFile::new()?;
