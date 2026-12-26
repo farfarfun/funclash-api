@@ -27,7 +27,13 @@ impl Core {
         hijack: bool,
         data: &[u8],
     ) -> bool {
-        let Ok(addresses) = serde_json::from_slice::<funclash_common::vpn::Addresses>(data) else {
+        let Ok(mut settings) = serde_json::from_slice::<Value>(data) else { return false };
+        if settings["stack"] != "mips"
+            || !matches!(settings["congestion-controller"].as_str(), Some("cubic" | "reno"))
+        {
+            return false;
+        }
+        let Ok(addresses) = serde_json::from_value::<funclash_common::vpn::Addresses>(settings["addresses"].take()) else {
             return false;
         };
         let dns = if hijack {
@@ -35,7 +41,8 @@ impl Core {
         } else {
             addresses.targets(ipv6)
         };
-        let config = json!({"enable":true,"mtu":mtu,"dns-hijack":dns,"auto-route":false});
+        let config = json!({"enable":true,"mtu":mtu,"dns-hijack":dns,"auto-route":false,
+            "stack":settings["stack"], "congestion-controller":settings["congestion-controller"]});
         let mut state = self.state.lock().await;
         if state.engine.is_none()
             || addresses
@@ -54,7 +61,7 @@ impl Core {
             addresses,
             ipv6,
         });
-        if self.apply(&mut state, raw, &picks, false).await.is_err() {
+        if self.apply(&mut state, raw, &picks, None).await.is_err() {
             state.vpn = None;
             state.start_pending = false;
             return false;

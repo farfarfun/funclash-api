@@ -75,6 +75,7 @@ pub fn preview(db: &Connection, args: &Value) -> Result<Value> {
 pub struct Replacements {
     dir: Option<PathBuf>,
     files: Vec<(String, bool)>,
+    removals: HashSet<usize>,
     installed: bool,
 }
 
@@ -107,6 +108,9 @@ fn destination(home: &Path, name: &str) -> io::Result<PathBuf> {
 fn undo(dir: &Path, files: &[(String, bool)]) -> io::Result<()> {
     let home = dir.parent().and_then(Path::parent).ok_or_else(invalid)?;
     for (i, (name, previous)) in files.iter().enumerate().rev() {
+        if dir.join(format!("{i}.new")).try_exists()? {
+            continue;
+        }
         let dest = destination(home, name)?;
         let old = dir.join(format!("{i}.old"));
         if *previous {
@@ -116,7 +120,7 @@ fn undo(dir: &Path, files: &[(String, bool)]) -> io::Result<()> {
                 }
                 fs::rename(old, &dest)?;
             }
-        } else if !dir.join(format!("{i}.new")).try_exists()? && dest.try_exists()? {
+        } else if dest.try_exists()? {
             fs::remove_file(&dest)?;
         }
         sync_dir(dest.parent().unwrap())?;
@@ -181,7 +185,17 @@ impl Replacements {
                     _ => format!("profiles/{id}.yaml"),
                 };
                 if names.insert(name.clone()) {
-                    self.copy(&staging, &home, &name, importing)?
+                    if !importing && key == "profiles" && item["type"] == "url"
+                        && !staging.join(&name).try_exists()? && home.join(&name).try_exists()?
+                    {
+                        if !destination(&home, &name)?.symlink_metadata()?.is_file() {
+                            return Err(invalid());
+                        }
+                        self.removals.insert(self.files.len());
+                        self.files.push((name, true));
+                    } else {
+                        self.copy(&staging, &home, &name, importing)?;
+                    }
                 }
             }
         }
@@ -236,7 +250,7 @@ impl Replacements {
         }
         builder.recursive(true).create(&root).and_then(|_| builder.recursive(false).create(&dir))
             .map_err(|_| Error::InvalidQuery)?;
-        Ok(Self { dir: Some(dir), files: Vec::new(), installed: false })
+        Ok(Self { dir: Some(dir), files: Vec::new(), removals: HashSet::new(), installed: false })
     }
 
     fn stage(&mut self, home: &Path, name: &str, importing: bool, mut input: impl Read) -> io::Result<()> {
@@ -287,7 +301,12 @@ impl Replacements {
             if !*previous && dest.try_exists()? {
                 return Err(invalid());
             }
-            fs::rename(new, &dest)?;
+            if self.removals.contains(&i) {
+                fs::rename(&dest, dir.join(format!("{i}.old")))?;
+            } else {
+                fs::rename(new, &dest)?;
+            }
+            sync_dir(dir)?;
             sync_dir(dest.parent().unwrap())?;
         }
         Ok(())
@@ -313,6 +332,54 @@ impl Drop for Replacements {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn undo_only_published_files_and_remove_missing_url_payloads() {
+        let home = std::env::temp_dir().join(format!("fc-plan-{}", rand::random::<u64>()));
+        let stage = home.join("staging");
+        fs::create_dir_all(stage.join("profiles")).unwrap();
+        fs::create_dir(home.join("profiles")).unwrap();
+        let first = home.join("profiles/1.yaml");
+        let second = home.join("profiles/2.yaml");
+        let path = home.join("database.sqlite");
+        let mut db = Connection::open(&path).unwrap();
+        crate::migration::migrate(&mut db).unwrap();
+        let mut req = json!({"op":"restore","home":home,"staging":stage,
+            "profiles":[{"id":1},{"id":2,"type":"url"}],"scripts":[],"clash_providers":[]});
+        for id in [1, 2] {
+            fs::write(stage.join(format!("profiles/{id}.yaml")), "new").unwrap();
+        }
+        for crash in [false, true] {
+            fs::write(&second, "old").unwrap();
+            let tx = db.transaction().unwrap();
+            let mut files = Replacements::begin(&tx).unwrap();
+            files.apply(&req).unwrap();
+            fs::write(&first, "conflict").unwrap();
+            fs::write(home.join("edit"), "external").unwrap();
+            fs::rename(home.join("edit"), &second).unwrap();
+            assert!(files.publish().is_err());
+            if crash { std::mem::forget(files); } else { drop(files); }
+            tx.rollback().unwrap();
+            crate::migration::migrate(&mut db).unwrap();
+            assert_eq!(fs::read_to_string(&second).unwrap(), "external");
+            fs::remove_file(&first).unwrap();
+        }
+        fs::remove_file(stage.join("profiles/2.yaml")).unwrap();
+        req["profiles"] = json!([{"id":2,"type":"url"}]);
+        for commit in [false, true] {
+            let tx = db.transaction().unwrap();
+            let mut files = Replacements::begin(&tx).unwrap();
+            files.apply(&req).unwrap();
+            files.publish().unwrap();
+            assert!(!second.exists());
+            std::mem::forget(files);
+            if commit { tx.commit().unwrap(); } else { tx.rollback().unwrap(); }
+            crate::migration::migrate(&mut db).unwrap();
+            assert_eq!(second.exists(), !commit);
+        }
+        drop(db);
+        fs::remove_dir_all(home).unwrap();
+    }
+
     #[test]
     fn mid_restore_failures_undo_additions_and_replacements() {
         let home = std::env::temp_dir().join(format!("fc-recovery-{}", std::process::id()));

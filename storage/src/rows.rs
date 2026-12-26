@@ -247,5 +247,7 @@ pub(crate) fn restore(db: &Connection, args: &Value) -> Result<()> {
     db.execute_batch("DELETE FROM rules WHERE profile_id NOT IN (SELECT id FROM profiles);
         DELETE FROM disabled_rules WHERE profile_id NOT IN (SELECT id FROM profiles) OR rule_id NOT IN (SELECT id FROM rules);
         DELETE FROM proxy_groups WHERE profile_id NOT IN (SELECT id FROM profiles);
-        DELETE FROM proxy_dialers WHERE profile_id NOT IN (SELECT id FROM profiles) OR proxy_id NOT IN (SELECT id FROM custom_proxies);")
+        DELETE FROM proxy_dialers WHERE profile_id NOT IN (SELECT id FROM profiles) OR proxy_id NOT IN (SELECT id FROM custom_proxies);
+        UPDATE subscription_state SET active=(SELECT id FROM profiles ORDER BY `order` NULLS LAST,id LIMIT 1)
+          WHERE active IS NOT NULL AND active NOT IN (SELECT id FROM profiles);")
 }

@@ -296,7 +296,7 @@ pub(super) fn network_state(
         None
     };
     Ok(json!({
-        "port":bound, "running":running, "tun":tun, "portBusy":busy, "addressError":overlap,
+        "port":bound, "allowLan":running && config["allow-lan"] == true, "running":running, "tun":tun, "portBusy":busy, "addressError":overlap,
         "dnsLoop":dns_loop(&config["dns"]), "redirect":tun && config["tun"]["auto-redirect"] == true
     }))
 }
@@ -439,7 +439,7 @@ mod tests {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
         let port = listener.local_addr()?.port();
         let config = json!({"mixed-port":port, "secret":"private", "dns":{
-            "listen":"0.0.0.0:53", "nameserver":["udp://127.0.0.1:53"], "fake-ip-range":"10.0.0.1/16"
+            "enable":true, "enhanced-mode":"fake-ip", "listen":"0.0.0.0:53", "nameserver":["udp://127.0.0.1:53"], "fake-ip-range":"10.0.0.1/16"
         }});
         let args =
             json!({"port":port, "vpn":true, "addresses":{"ipv4":"10.0.0.1","dns4":"10.0.0.2"}});

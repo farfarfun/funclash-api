@@ -174,7 +174,7 @@ impl Core {
     }
     pub async fn configure(&self, config: Value, selected: &Value) -> Result<()> {
         let mut state = self.state.lock().await;
-        self.apply(&mut state, config, selected, false).await
+        self.apply(&mut state, config, selected, None).await
     }
 
     pub async fn call(&self, method: &str, arguments: &Value) -> Result<Value> {
@@ -292,10 +292,10 @@ impl Core {
         s: &mut State,
         config: Value,
         selected: &Value,
-        staged: bool,
+        pending: Option<&Path>,
     ) -> Result<()> {
         let profile = s.profile_id;
-        self.apply_for(s, config, selected, staged, profile).await
+        self.apply_for(s, config, selected, pending, profile).await
     }
 
     fn effective(s: &State, mut effective: Value) -> Result<(Value, bool)> {
@@ -347,7 +347,7 @@ impl Core {
         s: &mut State,
         config: Value,
         selected: &Value,
-        staged: bool,
+        pending: Option<&Path>,
         profile: Option<i64>,
     ) -> Result<()> {
         let (effective, uses_system_dns) = Self::effective(s, config.clone())?;
@@ -371,9 +371,9 @@ impl Core {
         } else {
             None
         };
-        if staged {
+        if let Some(pending) = pending {
             let home = s.home()?;
-            if let Err(e) = fs::rename(home.join("config.yaml.pending"), home.join("config.yaml")) {
+            if let Err(e) = fs::rename(pending, home.join("config.yaml")) {
                 if let (Some(running), Some(previous)) = (&mut s.running, &s.engine) {
                     running.reload(previous.clone()).await?;
                 }
@@ -464,16 +464,11 @@ impl Core {
             }
             "trafficReport" => return s.usage.report(a),
             "trafficSettings" => {
-                let now = std::time::UNIX_EPOCH.elapsed()?.as_secs();
-                let State { engine, usage, .. } = &mut *s;
-                if let Some(e) = engine {
-                    usage.tick(now, &e.traffic_by_outbound());
-                    e.visit_usage(usage.enabled(), |row, bytes| usage.attribute(now, row, bytes));
-                }
-                let result = usage.configure(now, a)?;
-                if let Some(e) = engine {
+                s.sample();
+                let result = s.usage.configure(std::time::UNIX_EPOCH.elapsed()?.as_secs(), a)?;
+                if let Some(e) = &s.engine {
                     if a["clear"] == true { e.visit_usage(false, |_,_|{}); }
-                    e.visit_usage(usage.enabled(), |_,_|{});
+                    e.visit_usage(s.usage.enabled(), |_,_|{});
                 }
                 return Ok(result);
             }
@@ -505,7 +500,7 @@ impl Core {
                 });
                 let result = async {
                     let config = files::read_config(&path)?;
-                    self.apply_for(&mut s, config, &a["selected-map"], staged, a["profile-id"].as_i64()).await
+                    self.apply_for(&mut s, config, &a["selected-map"], staged.then_some(path.as_path()), a["profile-id"].as_i64()).await
                 }
                 .await;
                 if !staged && result.is_err() {
@@ -533,6 +528,14 @@ impl Core {
                 s.engine()?;
                 let mut next = s.config.clone();
                 files::patch(&mut next, a)?;
+                let pending = if next["mixed-port"] != s.config["mixed-port"] {
+                    let mut file = tempfile::NamedTempFile::new_in(s.home()?)?;
+                    serde_json::to_writer(&mut file, &next)?;
+                    file.as_file().sync_all()?;
+                    Some(file.into_temp_path())
+                } else {
+                    None
+                };
                 let previous_port = s.panel_port;
                 if let Some(port) = a.get("panel-port") {
                     s.panel_port = port
@@ -541,7 +544,7 @@ impl Core {
                         .context("invalid_arguments")?;
                 }
                 let selected = s.picks.clone();
-                if let Err(error) = self.apply(&mut s, next, &selected, false).await {
+                if let Err(error) = self.apply(&mut s, next, &selected, pending.as_deref()).await {
                     s.panel_port = previous_port;
                     return Err(error);
                 }
@@ -674,6 +677,13 @@ impl Core {
                     },
                 ).await;
             }
+            "networkReview" if a["action"] == "vpnStartup" => {
+                s.engine()?;
+                let global = ["route-address", "route-exclude-address"].iter().all(|key| {
+                    s.config["tun"][*key].as_array().is_some_and(Vec::is_empty)
+                });
+                return Ok(json!({"port":s.config["mixed-port"],"implicitGlobal":global}));
+            }
             "networkReview" if a["action"] == "state" => {
                 let running = s.running.is_some();
                 #[cfg(target_os = "android")]
@@ -749,7 +759,7 @@ impl Core {
                     let selected = s.picks.clone();
                     let config = s.config.clone();
                     let old = std::mem::replace(&mut s.system_dns, servers);
-                    if let Err(error) = self.apply(&mut s, config, &selected, false).await {
+                    if let Err(error) = self.apply(&mut s, config, &selected, None).await {
                         s.system_dns = old;
                         return Err(error);
                     }

@@ -75,7 +75,16 @@ pub fn draft(db: &Connection, input: &Value) -> Result<Value> {
         }
         _ => return Err(Error::InvalidQuery),
     }
-    Ok(json!({"previous":previous,"profile":profile,"download":download}))
+    let mut result = json!({"previous":previous,"profile":profile,"download":download});
+    if download && !previous.is_null() {
+        let id = profile["id"].as_i64().ok_or(Error::InvalidQuery)?;
+        result["fileRevision"] = match data["expected"].get("fileRevision") {
+            Some(revision) if revision.is_string() => revision.clone(),
+            Some(_) => return Err(Error::InvalidQuery),
+            None => draft_file(db, id, false)?["revision"].take(),
+        };
+    }
+    Ok(result)
 }
 
 pub fn apply_settings(profile: &mut Value, settings: &Value, url: Url) -> Result<()> {

@@ -595,13 +595,16 @@ async fn conditional_refresh_reuses_cached_payload_without_reloading_or_leaking_
             } else {
                 "200 OK"
             };
-            socket.write_all(format!("HTTP/1.1 {status}\r\nETag: \"{tag}\"\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{data}",data.len()).as_bytes()).await?;
+            let quota = if expected { "" } else { "Subscription-Userinfo: upload=10; download=20; total=1000\r\n" };
+            socket.write_all(format!("HTTP/1.1 {status}\r\n{quota}ETag: \"{tag}\"\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{data}",data.len()).as_bytes()).await?;
         }
         Ok::<_, anyhow::Error>(())
     });
     let client = Engine::from_yaml("rules: ['MATCH,DIRECT']")?;
     let old = Profile::download(&client, &url, "test").await?;
     let mut next = Profile::fetch(&client, &url, "test", Some(&old)).await?;
+    assert_eq!(old.summary()["quota"]["sample"]["at"], old.updated / 1000);
+    assert_eq!(next.quota, old.quota);
     assert!(old.same_config(&next));
     let args = next.providers()[0].clone();
     next.refresh_provider(&args).await?;

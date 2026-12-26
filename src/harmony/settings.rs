@@ -130,6 +130,11 @@ fn available(port: u16) -> bool {
     TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
 }
 
+fn own_listener(dir: &Path, port: u16) -> bool {
+    control::request(&dir.join("service"), &json!({"action":"summary"}))
+        .is_ok_and(|summary| summary["port"] == port)
+}
+
 pub(super) fn command(dir: &Path, api: i32, args: Value) -> Result<Value> {
     let limit = if api >= 23 { 256 } else { 64 };
     match args["action"].as_str().unwrap_or_default() {
@@ -212,8 +217,7 @@ pub(super) fn command(dir: &Path, api: i32, args: Value) -> Result<Value> {
             ensure!(port >= 1024, "invalid_port");
             if args["action"] == "checkPort" {
                 let free = available(port);
-                let own = !free && control::request(&dir.join("service"), &json!({"action":"summary"}))
-                    .is_ok_and(|summary| summary["port"] == port);
+                let own = !free && own_listener(dir, port);
                 return Ok(json!({"port":port,"available":free || own, "own":own}));
             }
             let next = (port..=port.saturating_add(100))
@@ -231,7 +235,7 @@ pub(super) fn command(dir: &Path, api: i32, args: Value) -> Result<Value> {
                 serde_json::from_value(args["network"].clone()).context("invalid_network")?;
             config.validate()?;
             if network(dir)?.port != config.port {
-                ensure!(available(config.port), "port_in_use");
+                ensure!(available(config.port) || own_listener(dir, config.port), "port_in_use");
             }
             save(dir, "vpn-network.json", config)?;
             Ok(json!(config))
@@ -346,6 +350,8 @@ mod tests {
             command(dir, 23, json!({"action":"checkPort","port":port}))?["available"],
             false
         );
+        net.port = port;
+        assert!(set(net).is_err());
         assert!(command(dir, 23, json!({"action":"nextPort","port":65535})).is_err());
         Ok(())
     }

@@ -51,6 +51,11 @@ fn local_files(db: &Connection) -> io::Result<Vec<(String, bool)>> {
     Ok(paths)
 }
 
+fn file_revision(db: &Connection) -> io::Result<Option<String>> {
+    db.query_row("SELECT max(token) FROM file_commit", [], |row| row.get(0))
+        .map_err(|_| invalid())
+}
+
 fn write(input: &Value) -> io::Result<()> {
     let snapshot = path(input, "snapshot")?;
     let dest = path(input, "archive")?;
@@ -65,6 +70,7 @@ fn write(input: &Value) -> io::Result<()> {
     let store = Store::open(snapshot.to_str().ok_or_else(invalid)?).map_err(|_| invalid())?;
     let db = store.0.lock().map_err(|_| invalid())?;
     let mut entries = local_files(&db)?;
+    let revision = file_revision(&db)?;
     drop(db);
     drop(store);
     entries.push((DB.into(), true));
@@ -102,6 +108,15 @@ fn write(input: &Value) -> io::Result<()> {
             remaining = remaining
                 .checked_sub(io::copy(&mut reader, &mut writer)?)
                 .ok_or_else(invalid)?;
+        }
+        let live = home.join(DB);
+        if live != snapshot && live.try_exists()? {
+            let db = Connection::open_with_flags(live, OpenFlags::SQLITE_OPEN_READ_WRITE)
+                .map_err(|_| invalid())?;
+            db.execute_batch("BEGIN IMMEDIATE").map_err(|_| invalid())?;
+            if file_revision(&db)? != revision {
+                return Err(invalid());
+            }
         }
         writer.finish()?.sync_all()
     })();

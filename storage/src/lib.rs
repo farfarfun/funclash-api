@@ -92,6 +92,9 @@ impl Store {
                 }
                 Some("saveSubscription") if !command["staged"].is_null() => {
                     files = recovery::Replacements::begin(&tx).map_err(|_| "cannot prepare file recovery")?;
+                    if !command["previous"].is_null() && !command["fileRevision"].is_string() {
+                        return Ok(serde_json::json!({"changes":[],"result":null}).to_string());
+                    }
                     files.install_subscription(command).map_err(|_| "cannot install subscription")?;
                 }
                 _ => {}
@@ -209,6 +212,50 @@ mod tests {
         assert_eq!(fs::read(&file).unwrap(), b"new data");
         drop(store);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn remote_edits_and_archives_reject_changed_files() {
+        use std::fs;
+        let home = std::env::temp_dir().join(format!("fc-draft-{}", std::process::id()));
+        fs::create_dir_all(home.join("profiles")).unwrap();
+        let store = Store::open(home.join("database.sqlite").to_str().unwrap()).unwrap();
+        let profile = json!({"id":1,"type":"url","label":"sub","url":"https://old.example",
+            "extendType":"standard","autoUpdateDurationMillis":86400000,"autoUpdate":false,
+            "selectedMap":{},"unfoldSet":[]});
+        call(&store, json!({"op":"saveProfiles","rows":[profile]}));
+        let file = home.join("profiles/1.yaml");
+        fs::write(&file, "first").unwrap();
+        let settings = json!({"autoUpdate":false,"airportUrl":"","intervalMinutes":1440});
+        let mut request = json!({"op":"draftSubscription","method":"panel.editSubscription",
+            "data":{"id":"1","label":"sub","url":"https://new.example","settings":settings,"expected":settings}});
+        request["data"]["expected"]["label"] = json!("sub");
+        let draft = call(&store, request.clone());
+        assert!(draft["fileRevision"].is_string());
+        request["data"]["expected"]["fileRevision"] = draft["fileRevision"].clone();
+        fs::write(&file, "external").unwrap();
+        let staged = home.join("download");
+        fs::write(&staged, "new").unwrap();
+        let mut save = json!({"op":"saveSubscription","home":home,"staged":staged,
+            "profile":draft["profile"],"previous":draft["previous"]});
+        assert!(call(&store, save.clone())["result"].is_null());
+        save["fileRevision"] = call(&store, request)["fileRevision"].clone();
+        assert!(call(&store, save.clone())["result"].is_null());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "external");
+        let snapshot = home.join("snapshot");
+        store.snapshot(snapshot.to_str().unwrap()).unwrap();
+        save["fileRevision"] = call(&store, json!({"op":"draftFile","id":1}))["revision"].clone();
+        assert_eq!(call(&store, save)["result"]["reload"], true);
+        let archive_path = home.join("test.zip");
+        let backup = json!({"op":"write","home":home,"snapshot":snapshot,
+            "archive":archive_path,"config":{"version":1}}).to_string();
+        assert_ne!(archive(&backup), "null");
+        assert!(!archive_path.exists());
+        fs::remove_file(&snapshot).unwrap();
+        store.snapshot(snapshot.to_str().unwrap()).unwrap();
+        assert_eq!(archive(&backup), "null");
+        drop(store);
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

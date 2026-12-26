@@ -205,7 +205,7 @@ fn configure_sniffer(raw: &mut Fields, changes: Fields) {
     }
 }
 
-fn providers(raw: &mut Fields, name: &str, directory: PathBuf, mut injected: Fields) {
+fn providers(raw: &mut Fields, name: &str, profiles: &std::path::Path, directory: PathBuf, mut injected: Fields) {
     if let Some(Value::Object(entries)) = raw.get_mut(name) {
         for (label, entry) in entries.iter_mut() {
             if !entry.is_object() || entry["type"] == "inline" {
@@ -216,9 +216,10 @@ fn providers(raw: &mut Fields, name: &str, directory: PathBuf, mut injected: Fie
                 Some(url) => format!("{label}@{url}"),
                 None => format!("{name}/{label}"),
             };
-            let path = directory.join(digest(key.as_bytes()));
+            let relative = directory.join(digest(key.as_bytes()));
+            let path = profiles.join(&relative);
             if let Some(url) = url {
-                let old = directory.join(digest(url.as_bytes()));
+                let old = profiles.join(&directory).join(digest(url.as_bytes()));
                 // A cache miss can be fetched again. Never replace an existing per-provider cache.
                 if old.symlink_metadata().is_ok_and(|meta| meta.is_file())
                     && fs::hard_link(&old, &path).is_ok()
@@ -226,7 +227,8 @@ fn providers(raw: &mut Fields, name: &str, directory: PathBuf, mut injected: Fie
                     let _ = fs::remove_file(old);
                 }
             }
-            entry["path"] = path.to_string_lossy().into_owned().into();
+            let cache = if url.is_some() { PathBuf::from("profiles").join(relative) } else { path };
+            entry["path"] = cache.to_string_lossy().into_owned().into();
         }
         if !injected.is_empty() {
             injected.extend(std::mem::take(entries));
@@ -548,19 +550,19 @@ fn assemble(mut req: Request, trace: Option<&mut Fields>) -> Result<Value, Strin
     }
     configure_sniffer(&mut raw, selected(&req.overrides, "sniffer", false));
     section(&mut raw, "profile").insert("store-selected".into(), false.into());
-    let cache = req
-        .profiles_path
-        .join("providers")
+    let cache = PathBuf::from("providers")
         .join(req.profile_id.to_string());
     providers(
         &mut raw,
         "proxy-providers",
+        &req.profiles_path,
         cache.join("proxies"),
         req.proxy_providers,
     );
     providers(
         &mut raw,
         "rule-providers",
+        &req.profiles_path,
         cache.join("rules"),
         req.rule_providers,
     );
@@ -684,7 +686,8 @@ mod tests {
         );
         let mut injected = Fields::new();
         injected.insert("local".into(), json!({"type":"file","path":"/trusted"}));
-        providers(&mut raw, "proxy-providers", dir.clone(), injected);
+        providers(&mut raw, "proxy-providers", &dir, PathBuf::new(), injected);
+        assert!(PathBuf::from(raw["proxy-providers"]["first"]["path"].as_str().unwrap()).is_relative());
         assert_eq!(fs::read_to_string(new).unwrap(), "current");
         assert_eq!(fs::read_to_string(old).unwrap(), "legacy");
         assert_eq!(raw["proxy-providers"]["local"]["path"], "/trusted");

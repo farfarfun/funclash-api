@@ -173,6 +173,9 @@ impl Profile {
             let (response, truncated, _) = client.request_with("DIRECT", request, 8 << 20).await?;
             if response.status() == http::StatusCode::NOT_MODIFIED {
                 let mut unchanged = cached.context("missing subscription cache")?.clone();
+                if let Some(quota) = &mut unchanged.quota && quota["sample"].is_null() {
+                    funclash_profile::updates::observe_quota(quota, &Value::Null, 0, unchanged.updated / 1000);
+                }
                 unchanged.updated = now();
                 if let Some(header) = response
                     .headers()
@@ -211,7 +214,7 @@ impl Profile {
             } else {
                 None
             };
-            let quota = response
+            let mut quota = response
                 .headers()
                 .get("subscription-userinfo")
                 .and_then(|header| header.to_str().ok())
@@ -233,6 +236,10 @@ impl Profile {
                 Ok((Arc::new(nodes), Arc::new(routing)))
             })
             .await??;
+            let updated = now();
+            if let Some(value) = &mut quota {
+                funclash_profile::updates::observe_quota(value, &Value::Null, 0, updated / 1000);
+            }
             return Ok(Self {
                 id: String::new(),
                 settings: Settings::default(),
@@ -242,7 +249,7 @@ impl Profile {
                     label.to_owned()
                 },
                 url: source.to_owned(),
-                updated: now(),
+                updated,
                 previous: None,
                 etag: tag,
                 quota,

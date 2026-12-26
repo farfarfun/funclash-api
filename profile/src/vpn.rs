@@ -63,10 +63,12 @@ impl Addresses {
             }
         }
         let Some(dns) = dns else { return Ok(()) };
-        if dns["enable"] != false && dns["enhanced-mode"].as_str().is_none_or(|s| s == "fake-ip") {
+        if dns["enable"] == true
+            && dns["enhanced-mode"].as_str().is_some_and(|s| s.eq_ignore_ascii_case("fake-ip"))
+        {
             for range in [
                 dns["fake-ip-range"].as_str().unwrap_or("198.18.0.1/16"),
-                dns["fake-ip-range6"].as_str().unwrap_or(""),
+                dns["fake-ip-range6"].as_str().filter(|_| dns["ipv6"] == true).unwrap_or(""),
             ] {
                 if range.is_empty() {
                     continue;
@@ -120,12 +122,15 @@ mod tests {
     use super::*;
     #[test]
     fn plan_checks_both_families_and_the_default_exception() {
-        let mut input = json!({"addresses":{},"dual":true,"dns":{"fake-ip-range":"198.18.0.0/16"}});
+        let mut input = json!({"addresses":{},"dual":true,"dns":{"enable":true,"enhanced-mode":"FAKE-IP","fake-ip-range":"198.18.0.0/16"}});
         assert_eq!(plan(&input)["addresses"]["dns4"], "198.18.0.2");
         input["addresses"] = json!({"ipv4":"198.18.1.1","dns4":"198.18.1.2"});
         assert_eq!(plan(&input)["error"], "vpn_fake_overlap");
         assert!(plan(&json!({"addresses":input["addresses"]}))["error"].is_null());
         assert!(plan(&json!({"addresses":input["addresses"],"dns":{"enhanced-mode":"redir-host"}}))["error"].is_null());
+        for dns in [json!({"enable":true}), json!({"enable":false,"enhanced-mode":"fake-ip"})] {
+            assert!(plan(&json!({"addresses":input["addresses"],"dns":dns}))["error"].is_null());
+        }
         input["addresses"] = plan(&input)["suggestion"].clone();
         input["exclude"] = json!(["198.18.0.0/15"]);
         assert_eq!(plan(&input)["error"], "vpn_route_overlap");

@@ -95,6 +95,7 @@ fn shared(method: &str) -> Option<PanelPermission> {
         | "panel.selectProxy"
         | "panel.setRunning"
         | "panel.applyProfile"
+        | "panel.getSubscriptionRevision"
         | "panel.editSubscription"
         | "panel.importSubscription"
         | "panel.updateSubscription"

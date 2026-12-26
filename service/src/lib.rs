@@ -232,16 +232,11 @@ impl Service {
             "panel.trafficReport" => return self.state.lock().await.usage.report(args),
             "panel.trafficSettings" => {
                 let mut state = self.state.lock().await;
-                let State { engine, usage, .. } = &mut *state;
-                let time = now() / 1000;
-                if let Some(e) = engine.as_ref() {
-                    usage.tick(time, &e.traffic_by_outbound());
-                    e.visit_usage(usage.enabled(), |row, bytes| usage.attribute(time, row, bytes));
-                }
-                let result = usage.configure(time, args)?;
-                if let Some(e) = engine {
+                state.sample();
+                let result = state.usage.configure(now() / 1000, args)?;
+                if let Some(e) = &state.engine {
                     if args["clear"] == true { e.visit_usage(false, |_,_|{}); }
-                    e.visit_usage(usage.enabled(), |_,_|{});
+                    e.visit_usage(state.usage.enabled(), |_,_|{});
                 }
                 return Ok(result);
             }

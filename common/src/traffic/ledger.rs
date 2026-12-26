@@ -17,7 +17,7 @@ pub struct Ledger {
     details: bool,
     last: [u64; 4],
     buckets: BTreeMap<u64, Value>,
-    dirty: bool,
+    dirty: std::collections::BTreeSet<u64>,
     last_write: u64,
     storage_error: bool,
     damaged: Vec<(u64, PathBuf)>,
@@ -79,6 +79,13 @@ impl Ledger {
         ledger
     }
 
+    fn history_file(path: &Path) -> Option<(u64, bool)> {
+        let (number, suffix) = path.file_name()?.to_str()?.split_once('.')?;
+        let day = number.parse::<u64>().ok()?;
+        let damaged = suffix.strip_prefix("corrupt-").is_some_and(|s| s.parse::<u32>().is_ok());
+        (number == day.to_string() && (damaged || suffix == "json")).then_some((day, damaged))
+    }
+
     fn load(&mut self, now: u64) -> Result<()> {
         fs::create_dir_all(&self.path)?;
         ensure!(
@@ -94,11 +101,7 @@ impl Ledger {
         let entries = fs::read_dir(&self.path)?.collect::<std::io::Result<Vec<_>>>()?;
         for file in entries {
             let path = file.path();
-            let Some(name) = path.file_name().and_then(|v| v.to_str()) else { continue };
-            let Some((number, suffix)) = name.split_once('.') else { continue };
-            let Ok(day) = number.parse::<u64>() else { continue };
-            let damaged = suffix.strip_prefix("corrupt-").is_some_and(|s| s.parse::<u32>().is_ok());
-            if !damaged && suffix != "json" { continue; }
+            let Some((day, damaged)) = Self::history_file(&path) else { continue };
             if day < first / DAY {
                 fs::remove_file(path)?;
                 continue;
@@ -173,13 +176,13 @@ impl Ledger {
     }
 
     pub fn flush(&mut self) {
-        if !self.dirty || self.path.as_os_str().is_empty() {
+        if self.dirty.is_empty() || self.path.as_os_str().is_empty() {
             return;
         }
-        if let Some((&slot, _)) = self.buckets.last_key_value() {
-            self.storage_error = self.write_day(slot / DAY).is_err();
-            self.dirty = self.storage_error;
-        }
+        let mut days = std::mem::take(&mut self.dirty);
+        days.retain(|day| self.write_day(*day).is_err());
+        self.storage_error = !days.is_empty();
+        self.dirty = days;
     }
 
     fn prune(&mut self, now: u64) -> Result<()> {
@@ -237,7 +240,7 @@ impl Ledger {
                 );
             }
             self.last = current;
-            self.dirty = true;
+            self.dirty.insert(slot / DAY);
         }
         if now.abs_diff(self.last_write) >= 60 {
             self.flush();
@@ -304,7 +307,7 @@ impl Ledger {
             }
             sum(rank, key, bytes);
         }
-        self.dirty = true;
+        self.dirty.insert(slot / DAY);
     }
 
     pub fn configure(&mut self, now: u64, args: &Value) -> Result<Value> {
@@ -329,20 +332,27 @@ impl Ledger {
         self.prune(now)?;
         if clear || !details {
             self.candidates.iter_mut().for_each(HashMap::clear);
-            if clear || disabling {
-                self.remove_damaged_before(u64::MAX)?;
-            }
-            let days: std::collections::BTreeSet<_> =
-                self.buckets.keys().map(|t| t / DAY).collect();
             if clear {
-                self.buckets.clear()
-            } else {
-                for row in self.buckets.values_mut() {
-                    row.as_object_mut().unwrap().remove("rank");
+                self.buckets.clear();
+                self.dirty.clear();
+                self.damaged.clear();
+                for entry in fs::read_dir(&self.path)? {
+                    let file = entry?.path();
+                    if Self::history_file(&file).is_some() {
+                        fs::remove_file(file)?;
+                    }
                 }
-            }
-            for day in days {
-                self.write_day(day)?;
+            } else {
+                if disabling {
+                    self.remove_damaged_before(u64::MAX)?;
+                }
+                for (&slot, row) in &mut self.buckets {
+                    if row.as_object_mut().unwrap().remove("rank").is_some() {
+                        self.dirty.insert(slot / DAY);
+                    }
+                }
+                self.flush();
+                ensure!(self.dirty.is_empty(), "traffic storage unavailable");
             }
         }
         self.storage_error = false;
@@ -451,6 +461,35 @@ mod tests {
 
     fn usage(up: u64, down: u64) -> Value {
         json!({"direct":{"upTotal":up},"proxy":{"downTotal":down}})
+    }
+
+    #[test]
+    fn clock_rollback_flushes_both_days_and_clear_includes_future_files() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("fc-clock-{}", std::process::id()));
+        let later = 10 * DAY + SLOT;
+        let earlier = later - 2 * SLOT;
+        let query = json!({"dimension":"domain","bounds":[earlier,earlier+3600]});
+        let mut ledger = Ledger::open(&root, later);
+        ledger.configure(later, &json!({"days":7,"details":true}))?;
+        ledger.tick(later, &usage(40, 0));
+        ledger.attribute(later, &json!({"metadata":{"host":"example.org"}}), 40);
+        ledger.tick(earlier, &usage(140, 0));
+        ledger.flush();
+        drop(ledger);
+        let check = Ledger::open(&root, later);
+        assert_eq!(check.report(&query)?["up"], 140);
+        drop(check);
+        let mut ledger = Ledger::open(&root, earlier);
+        let extra = ledger.path.join("other.json");
+        fs::write(&extra, "keep")?;
+        ledger.configure(earlier, &json!({"days":7,"details":true,"clear":true}))?;
+        drop(ledger);
+        let report = Ledger::open(&root, later).report(&query)?;
+        assert_eq!(report["up"], 0);
+        assert_eq!(report["leaders"], json!([]));
+        assert!(extra.exists());
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]
