@@ -232,6 +232,14 @@ pub(crate) fn restore(db: &Connection, args: &Value) -> Result<()> {
         }
         let rows = args[table].as_array().ok_or(Error::InvalidQuery)?;
         if overwrite {
+            if table == "profiles" {
+                let ids: Vec<_> = rows.iter().map(|row| &row["id"]).collect();
+                db.execute(
+                    "INSERT OR IGNORE INTO pending_cleanup(id)
+                     SELECT id FROM profiles WHERE type!='custom' AND id NOT IN (SELECT value FROM json_each(?))",
+                    [json!(ids).to_string()],
+                )?;
+            }
             replace(db, table, rows, None)?
         } else {
             put(

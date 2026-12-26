@@ -46,9 +46,11 @@ fn manifest(db: &Connection, phrase: &str) -> Result<Value> {
         let url = p["url"].as_str().context("missing source")?;
         let site = p["airportUrl"].as_str().filter(|s| *s != url).unwrap_or("");
         let minutes = p["autoUpdateDurationMillis"].as_u64().unwrap_or(0) / 60000;
+        let minutes = if minutes == 0 { 1440 } else { minutes as i64 };
+        ensure!(funclash_profile::updates::INTERVAL_MINUTES.contains(&minutes), "edit the subscription update interval");
         items.push(
             json!({"url":url,"label":p["label"],"settings":{"airportUrl":site,
-            "intervalMinutes":if minutes==0 {1440} else {minutes},"autoUpdate":p["autoUpdate"]}}),
+            "intervalMinutes":minutes,"autoUpdate":p["autoUpdate"]}}),
         );
     }
     ensure!((1..=128).contains(&items.len()));
@@ -181,7 +183,12 @@ fn private_settings_and_additive_restore() {
         !String::from_utf8_lossy(&fs::read(home.join("settings.sqlite")).unwrap())
             .contains("private-marker")
     );
-    let draft=subscriptions::draft(&db,&json!({"method":"panel.importSubscription","data":{"label":"one","url":"https://example.org/sub"}})).unwrap();
+    let mut draft=subscriptions::draft(&db,&json!({"method":"panel.importSubscription","data":{"label":"one","url":"https://example.org/sub"}})).unwrap();
+    for minutes in [0_i64, 10_000_000_000] {
+        draft["profile"]["autoUpdateDurationMillis"] = json!(minutes * 60000);
+        assert!(subscriptions::commit(&db, &draft).is_err());
+    }
+    draft["profile"]["autoUpdateDurationMillis"] = json!(9_999_999_999_i64 * 60000);
     subscriptions::commit(&db, &draft).unwrap();
     let backup = execute(
         &db,
@@ -195,6 +202,7 @@ fn private_settings_and_additive_restore() {
     let restored = execute(&db, &plan).unwrap();
     let rows = &restored["profiles"];
     assert_eq!(rows[0]["label"], "one");
+    assert_eq!(rows[0]["autoUpdateDurationMillis"], 9_999_999_999_i64 * 60000);
     drop(db);
     let import = |profiles: Value| -> Value {
         let args = json!({"op":"import","fromWebDav":true,"rows":profiles});

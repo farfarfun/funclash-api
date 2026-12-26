@@ -466,6 +466,7 @@ impl Core {
             "trafficSettings" => {
                 s.sample();
                 let result = s.usage.configure(std::time::UNIX_EPOCH.elapsed()?.as_secs(), a)?;
+                if result == false { return Ok(result); }
                 if let Some(e) = &s.engine {
                     if a["clear"] == true { e.visit_usage(false, |_,_|{}); }
                     e.visit_usage(s.usage.enabled(), |_,_|{});

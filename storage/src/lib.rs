@@ -73,63 +73,78 @@ impl Store {
                 _ => result,
             }
         } else if !operation.query() {
-            let command = &input;
-            let tx = db
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .map_err(|_| "profile database busy")?;
-            if let Some(expected) = command["revision"].as_str() {
-                if commands::revision(&tx).map_err(|_| "cannot check local data")? != expected {
-                    return Err("local data changed".into());
-                }
+            let restore_settings = operation.action == "restore" && !input["settings"].is_null();
+            if restore_settings {
+                settings::attach(&db, &input["settings"])
+                    .map_err(|_| "invalid or unavailable business settings")?;
             }
-            let result =
-                commands::write(&tx, &operation, command).map_err(|_| "cannot save local data")?;
-            let mut files = recovery::Replacements::default();
-            match command["op"].as_str() {
-                Some("restore" | "import") if !command["staging"].is_null() => {
-                    files = recovery::Replacements::begin(&tx).map_err(|_| "cannot prepare file recovery")?;
-                    files.apply(command).map_err(|_| "cannot install backup files")?;
-                }
-                Some("saveSubscription") if !command["staged"].is_null() => {
-                    files = recovery::Replacements::begin(&tx).map_err(|_| "cannot prepare file recovery")?;
-                    if !command["previous"].is_null() && !command["fileRevision"].is_string() {
-                        return Ok(serde_json::json!({"changes":[],"result":null}).to_string());
-                    }
-                    files.install_subscription(command).map_err(|_| "cannot install subscription")?;
-                }
-                _ => {}
+            let result = self.write(&mut db, &operation, &input);
+            if restore_settings {
+                db.execute_batch("DETACH DATABASE business")
+                    .map_err(|_| "cannot detach business settings")?;
             }
-            if let Some(expected) = command.get("fileRevision") {
-                let id = command["profile"]["id"].as_i64().ok_or("invalid profile")?;
-                let file = subscriptions::draft_file(&tx, id, false).map_err(|_| "cannot read subscription")?;
-                if expected != &file["revision"] {
-                    return Ok(serde_json::json!({"changes":[],"result":null}).to_string());
-                }
-            }
-            files.publish().map_err(|_| "cannot publish files")?;
-            tx.commit().map_err(|_| "cannot commit local data")?;
-            files.commit();
-            match operation.action {
-                "restore" => self.1.lock().unwrap().invalidate(None),
-                "deleteSubscription" => self.1.lock().unwrap().invalidate(command["id"].as_i64()),
-                "saveSubscription" if !command["staged"].is_null()
-                    || ["url", "ageSecretKey"].iter().any(|&key| {
-                        command["previous"][key].as_str().unwrap_or_default()
-                            != command["profile"][key].as_str().unwrap_or_default()
-                    }) => self.1.lock().unwrap().invalidate(command["profile"]["id"].as_i64()),
-                _ => {}
-            }
-            if matches!(
-                operation.action,
-                "deleteSubscription" | "resumeSubscriptions"
-            ) {
-                subscriptions::clean(&mut db);
-            }
-            operation.response(result)
+            result?
         } else {
             commands::read(&db, &operation, &input).map_err(|_| "cannot read local data")?
         };
         Ok(result.to_string())
+    }
+
+    fn write(
+        &self,
+        db: &mut Connection,
+        operation: &contract::Command,
+        command: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| "profile database busy")?;
+        if let Some(expected) = command["revision"].as_str() {
+            if commands::revision(&tx).map_err(|_| "cannot check local data")? != expected {
+                return Err("local data changed".into());
+            }
+        }
+        let mut files = recovery::Replacements::default();
+        if matches!(operation.action, "restore" | "import") && !command["staging"].is_null() {
+            files = recovery::Replacements::begin(&tx).map_err(|_| "cannot prepare file recovery")?;
+            files.apply(&tx, command).map_err(|_| "cannot install backup files")?;
+        }
+        let result =
+            commands::write(&tx, operation, command).map_err(|_| "cannot save local data")?;
+        if operation.action == "saveSubscription" && !command["staged"].is_null() {
+            files = recovery::Replacements::begin(&tx).map_err(|_| "cannot prepare file recovery")?;
+            if !command["previous"].is_null() && !command["fileRevision"].is_string() {
+                return Ok(serde_json::json!({"changes":[],"result":null}));
+            }
+            files.install_subscription(command).map_err(|_| "cannot install subscription")?;
+        }
+        if let Some(expected) = command.get("fileRevision") {
+            let id = command["profile"]["id"].as_i64().ok_or("invalid profile")?;
+            let file = subscriptions::draft_file(&tx, id, false).map_err(|_| "cannot read subscription")?;
+            if expected != &file["revision"] {
+                return Ok(serde_json::json!({"changes":[],"result":null}));
+            }
+        }
+        files.publish().map_err(|_| "cannot publish files")?;
+        tx.commit().map_err(|_| "cannot commit local data")?;
+        files.commit();
+        match operation.action {
+            "restore" => self.1.lock().unwrap().invalidate(None),
+            "deleteSubscription" => self.1.lock().unwrap().invalidate(command["id"].as_i64()),
+            "saveSubscription" if !command["staged"].is_null()
+                || ["url", "ageSecretKey"].iter().any(|&key| {
+                    command["previous"][key].as_str().unwrap_or_default()
+                        != command["profile"][key].as_str().unwrap_or_default()
+                }) => self.1.lock().unwrap().invalidate(command["profile"]["id"].as_i64()),
+            _ => {}
+        }
+        if matches!(
+            operation.action,
+            "deleteSubscription" | "resumeSubscriptions" | "restore"
+        ) {
+            subscriptions::clean(db);
+        }
+        Ok(operation.response(result))
     }
 
     pub fn snapshot(&self, path: &str) -> Result<(), String> {
@@ -212,6 +227,45 @@ mod tests {
         assert_eq!(fs::read(&file).unwrap(), b"new data");
         drop(store);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn overwrite_releases_removed_subscriptions_for_import_and_keeps_external_files() {
+        use std::fs;
+        let home = std::env::temp_dir().join(format!("fc-overwrite-{}", rand::random::<u64>()));
+        let stage = home.join("staging");
+        let path = home.join("database.sqlite");
+        fs::create_dir_all(stage.join("profiles")).unwrap();
+        fs::create_dir_all(home.join("profiles/providers/1")).unwrap();
+        for id in [1, 3] {
+            let name = format!("profiles/{id}.yaml");
+            fs::write(stage.join(&name), "backup").unwrap();
+            fs::write(home.join(name), "original").unwrap();
+        }
+        let profile = |id| json!({"id":id,"label":format!("item {id}"),"type":"url",
+            "url":format!("https://example.org/{id}"),"extendType":"standard",
+            "autoUpdateDurationMillis":86400000,"autoUpdate":true,"selectedMap":{},"unfoldSet":[]});
+        let open = || Store::open(path.to_str().unwrap()).unwrap();
+        let store = open();
+        call(&store, json!({"op":"saveProfiles","rows":[profile(1)]}));
+        let restore = |id| json!({"op":"restore","home":home,"staging":stage,"overwrite":true,
+            "Profiles":[profile(id)],"Scripts":[],"Rules":[],"DisabledRules":[],"ProxyGroups":[],
+            "RuleProviders":[],"CustomProxies":[],"ProxyDialers":[],"IconSets":null});
+        assert!(store.request(&restore(3).to_string()).is_err());
+        assert_eq!(fs::read(home.join("profiles/1.yaml")).unwrap(), b"original");
+        call(&store, restore(2));
+        drop(store);
+        let store = open();
+        assert!(!home.join("profiles/providers/1").exists());
+        let plan = call(&store, json!({"op":"preview","subscriptions":true,
+            "profiles":[profile(1),profile(3)],"home":home,"staging":stage}));
+        assert_eq!(plan["added"], json!([1]));
+        assert_eq!(plan["conflicts"], json!([2]));
+        call(&store, json!({"op":"import","rows":plan["rows"],"staging":stage,"home":home}));
+        assert_eq!(fs::read(home.join("profiles/1.yaml")).unwrap(), b"backup");
+        assert_eq!(fs::read(home.join("profiles/3.yaml")).unwrap(), b"original");
+        drop(store);
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

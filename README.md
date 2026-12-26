@@ -17,7 +17,7 @@ Each link grants control of the service, including subscriptions and backups. Gi
 
 ## Subscription settings
 
-`panel.editSubscription` takes an `id`, a non-empty `label`, an optional replacement `url` and `settings` with `airportUrl` (public HTTP/S website), `autoUpdate` (boolean) and `intervalMinutes` (positive integer, default 1440). Omit the URL to keep the subscription credential private. Profile summaries include the settings. A failed replacement preserves the saved subscription.
+`panel.editSubscription` takes an `id`, a non-empty `label`, an optional replacement `url` and `settings` with `airportUrl` (public HTTP/S website), `autoUpdate` (boolean) and `intervalMinutes` (1 to 9999999999 minutes, default 1440). Omit the URL to keep the subscription credential private. Profile summaries include the settings. A failed replacement preserves the saved subscription.
 
 ### Routing, DNS and added rules
 

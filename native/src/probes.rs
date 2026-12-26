@@ -217,33 +217,42 @@ fn dns_loop(dns: &Value) -> bool {
     else {
         return false;
     };
-    [
+    let servers = [
         "nameserver",
+        "default-nameserver",
         "fallback",
         "direct-nameserver",
         "proxy-server-nameserver",
     ]
-    .iter()
-    .flat_map(|key| dns[*key].as_array().into_iter().flatten())
-    .filter_map(Value::as_str)
-    .filter_map(|s| {
-        let addr = s
-            .strip_prefix("udp://")
-            .or_else(|| s.strip_prefix("tcp://"))
-            .unwrap_or(s);
-        addr.parse::<SocketAddr>().ok().or_else(|| {
-            addr.parse::<IpAddr>()
-                .ok()
-                .map(|ip| SocketAddr::new(ip, 53))
+    .map(|key| &dns[key]);
+    let policies = ["nameserver-policy", "proxy-server-nameserver-policy"]
+        .into_iter()
+        .filter_map(|key| dns[key].as_object())
+        .flat_map(|map| map.values());
+    servers
+        .into_iter()
+        .chain(policies)
+        .flat_map(|v| v.as_array().map_or(std::slice::from_ref(v), Vec::as_slice))
+        .filter_map(Value::as_str)
+        .flat_map(|s| s.split([',', ' ', ';']))
+        .filter_map(|s| {
+            let addr = s
+                .strip_prefix("udp://")
+                .or_else(|| s.strip_prefix("tcp://"))
+                .unwrap_or(s);
+            addr.parse::<SocketAddr>().ok().or_else(|| {
+                addr.parse::<IpAddr>()
+                    .ok()
+                    .map(|ip| SocketAddr::new(ip, 53))
+            })
         })
-    })
-    .any(|addr| {
-        addr.port() == listen.port()
-            && (addr.ip() == listen.ip()
-                || (listen.ip().is_unspecified()
-                    && addr.ip().is_loopback()
-                    && listen.is_ipv4() == addr.is_ipv4()))
-    })
+        .any(|addr| {
+            addr.port() == listen.port()
+                && (addr.ip() == listen.ip()
+                    || (listen.ip().is_unspecified()
+                        && addr.ip().is_loopback()
+                        && listen.is_ipv4() == addr.is_ipv4()))
+        })
 }
 
 pub(super) fn network_state(
@@ -427,6 +436,24 @@ mod tests {
             r#"{"ip":"1.1.1.1","country":"Australia"}"#,
         ] {
             assert!(outbound_info(invalid, true).is_none());
+        }
+    }
+
+    #[test]
+    fn dns_review_checks_bootstrap_and_policy_targets() {
+        let mut dns = json!({"listen":"127.0.0.1:5353","default-nameserver":["127.0.0.1:5353"]});
+        assert!(dns_loop(&dns));
+        dns["default-nameserver"] = json!(["127.0.0.1:53"]);
+        for key in ["nameserver-policy", "proxy-server-nameserver-policy"] {
+            for servers in [json!("1.1.1.1,udp://127.0.0.1:5353"), json!(["tcp://127.0.0.1:5353"])] {
+                dns[key] = json!({"example.org":servers});
+                assert!(dns_loop(&dns));
+                dns["enable"] = json!(false);
+                assert!(!dns_loop(&dns));
+                dns["enable"] = json!(true);
+                dns[key] = json!({"example.org":["1.1.1.1:5353","127.0.0.1:53"]});
+                assert!(!dns_loop(&dns));
+            }
         }
     }
 

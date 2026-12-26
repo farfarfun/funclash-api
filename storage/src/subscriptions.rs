@@ -1,4 +1,5 @@
 use crate::{references, rows};
+use funclash_profile::updates::INTERVAL_MINUTES;
 use rusqlite::{params, Connection, Error, Result};
 use serde_json::{json, Value};
 use url::Url;
@@ -47,6 +48,7 @@ pub fn draft(db: &Connection, input: &Value) -> Result<Value> {
                 .pop()
                 .ok_or(Error::InvalidQuery)?;
             let old = previous["url"].as_str().ok_or(Error::InvalidQuery)?;
+            let site = previous["airportUrl"].as_str().unwrap_or_default();
             let expected = &data["expected"];
             let minutes = previous["autoUpdateDurationMillis"]
                 .as_i64()
@@ -58,7 +60,7 @@ pub fn draft(db: &Connection, input: &Value) -> Result<Value> {
                 || expected["label"] != previous["label"]
                 || expected["autoUpdate"] != previous["autoUpdate"]
                 || expected["intervalMinutes"] != minutes
-                || expected["airportUrl"] != previous["airportUrl"].as_str().unwrap_or_default()
+                || expected["airportUrl"] != if site == old { "" } else { site }
                 || expected["updated"].as_i64().map(|ms| ms / 1000)
                     != previous["lastUpdateDate"].as_i64()
             {
@@ -72,6 +74,9 @@ pub fn draft(db: &Connection, input: &Value) -> Result<Value> {
             profile["url"] = json!(source);
             profile["label"] = json!(label);
             apply_settings(&mut profile, settings, url)?;
+            if !download && site == old && settings["airportUrl"] == "" {
+                profile["airportUrl"] = json!(site);
+            }
         }
         _ => return Err(Error::InvalidQuery),
     }
@@ -94,7 +99,7 @@ pub fn apply_settings(profile: &mut Value, settings: &Value, url: Url) -> Result
     }
     let interval = settings["intervalMinutes"]
         .as_i64()
-        .filter(|n| (1..=525600).contains(n))
+        .filter(|n| INTERVAL_MINUTES.contains(n))
         .ok_or(Error::InvalidQuery)?;
     let auto = settings["autoUpdate"]
         .as_bool()
@@ -125,6 +130,14 @@ pub fn commit(db: &Connection, input: &Value) -> Result<Value> {
     let id = profile["id"].as_i64().ok_or(Error::InvalidQuery)?;
     let label = profile["label"].as_str().ok_or(Error::InvalidQuery)?;
     let url = profile["url"].as_str().ok_or(Error::InvalidQuery)?;
+    if profile["type"] == "url"
+        && profile["autoUpdateDurationMillis"] != previous["autoUpdateDurationMillis"]
+    {
+        let millis = profile["autoUpdateDurationMillis"].as_i64().ok_or(Error::InvalidQuery)?;
+        if millis % 60000 != 0 || !INTERVAL_MINUTES.contains(&(millis / 60000)) {
+            return Err(Error::InvalidQuery);
+        }
+    }
     let current = rows::query(db, "profiles", "id", &json!(id))?
         .pop()
         .unwrap_or_default();
@@ -160,6 +173,28 @@ pub fn commit(db: &Connection, input: &Value) -> Result<Value> {
 mod tests {
     use super::*;
     use crate::Store;
+
+    #[test]
+    fn hidden_subscription_address_stays_private_on_edit() {
+        let store = Store::open(":memory:").unwrap();
+        let db = store.0.lock().unwrap();
+        let url = "https://example.org/secret";
+        let mut first = draft(&db, &json!({"method":"panel.importSubscription",
+            "data":{"label":"one","url":url}})).unwrap();
+        first["profile"]["airportUrl"] = json!(url);
+        commit(&db, &first).unwrap();
+        let id = first["profile"]["id"].to_string();
+        let mut request = json!({"method":"panel.editSubscription","data":{"id":id,"label":"two",
+            "settings":{"airportUrl":"","autoUpdate":true,"intervalMinutes":525601},
+            "expected":{"label":"one","airportUrl":"","autoUpdate":true,"intervalMinutes":1440,"fileRevision":"1"}}});
+        let edit = draft(&db, &request).unwrap();
+        assert_eq!(edit["profile"]["airportUrl"], url);
+        request["data"]["url"] = json!("https://example.org/new");
+        assert_eq!(draft(&db, &request).unwrap()["profile"]["airportUrl"], "");
+        request["data"]["expected"]["airportUrl"] = json!("https://example.org");
+        assert!(draft(&db, &request).is_err());
+        commit(&db, &edit).unwrap();
+    }
 
     #[test]
     fn stale_edit_and_duplicate_import_leave_the_original_untouched() {

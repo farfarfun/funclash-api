@@ -12,7 +12,7 @@ mod providers;
 pub(super) struct Settings {
     airport_url: String,
     pub auto_update: bool,
-    pub interval_minutes: u32,
+    pub interval_minutes: i64,
 }
 
 impl Default for Settings {
@@ -27,7 +27,10 @@ impl Default for Settings {
 
 impl Settings {
     pub fn validate(&self, source: &str) -> Result<()> {
-        ensure!(self.interval_minutes > 0, "invalid interval");
+        ensure!(
+            funclash_profile::updates::INTERVAL_MINUTES.contains(&self.interval_minutes),
+            "invalid interval"
+        );
         if !self.airport_url.is_empty() {
             let site = Url::parse(&self.airport_url)?;
             ensure!(
@@ -98,7 +101,7 @@ impl Profile {
         funclash_profile::updates::due(
             self.settings.auto_update,
             Some(self.updated.try_into().unwrap_or(i64::MAX)),
-            i64::from(self.settings.interval_minutes) * 60_000,
+            self.settings.interval_minutes.saturating_mul(60_000),
             time.try_into().unwrap_or(i64::MAX),
         )
     }

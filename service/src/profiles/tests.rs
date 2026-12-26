@@ -1,5 +1,13 @@
 use super::*;
 
+#[test]
+fn update_interval_accepts_the_native_ten_digit_range() {
+    for minutes in [0_i64, 525_601, 9_999_999_999, 10_000_000_000] {
+        let settings: Settings = serde_json::from_value(json!({"intervalMinutes":minutes})).unwrap();
+        assert_eq!(settings.validate("https://example.org").is_ok(), matches!(minutes, 525_601 | 9_999_999_999));
+    }
+}
+
 const YAML: &str = r#"
 mixed-port: 1
 allow-lan: true

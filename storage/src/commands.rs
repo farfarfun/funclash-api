@@ -146,7 +146,16 @@ pub fn write(db: &Connection, command: &crate::contract::Command, args: &Value) 
         }
         "replace" => rows::replace(db, table, items()?, args["owner"].as_i64())?,
         "remove" => rows::remove(db, table, &args["ids"])?,
-        "restore" => rows::restore(db, args)?,
+        "restore" => {
+            rows::restore(db, args)?;
+            if !args["settings"].is_null() {
+                crate::settings::restore(db, &args["settings"])?;
+                return crate::subscriptions::transition(
+                    db,
+                    &json!({"op":"resumeSubscriptions","active":args["active"],"reset":true}),
+                );
+            }
+        }
         "import" => {
             let first = args["fromWebDav"] == true
                 && !db.query_row("SELECT EXISTS(SELECT 1 FROM profiles)", [], |r| {

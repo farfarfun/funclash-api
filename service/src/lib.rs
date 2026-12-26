@@ -234,6 +234,7 @@ impl Service {
                 let mut state = self.state.lock().await;
                 state.sample();
                 let result = state.usage.configure(now() / 1000, args)?;
+                if result == false { return Ok(result); }
                 if let Some(e) = &state.engine {
                     if args["clear"] == true { e.visit_usage(false, |_,_|{}); }
                     e.visit_usage(state.usage.enabled(), |_,_|{});

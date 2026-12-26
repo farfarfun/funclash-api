@@ -1,5 +1,7 @@
 use serde_json::{json, Value};
 
+pub const INTERVAL_MINUTES: std::ops::RangeInclusive<i64> = 1..=9_999_999_999;
+
 pub struct Transition<T> {
     pub active: Option<T>,
     pub stop: bool,

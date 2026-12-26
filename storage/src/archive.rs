@@ -202,6 +202,13 @@ fn unpack(input: &Value) -> io::Result<Value> {
         if schema > migration::VERSION {
             return Ok(json!({"error":"newerVersion"}));
         }
+        let store = Store::open(database.to_str().ok_or_else(invalid)?).map_err(|_| invalid())?;
+        let db = store.0.lock().map_err(|_| invalid())?;
+        for (name, required) in local_files(&db)? {
+            if required && !root.join(name).is_file() {
+                return Err(invalid());
+            }
+        }
         result["database"] = json!(database);
         result["hasIcons"] = json!(schema >= 17);
     }
@@ -262,6 +269,41 @@ mod tests {
         ] {
             assert!(!allowed(name))
         }
+    }
+
+    #[test]
+    fn read_requires_local_payloads_but_allows_empty_url_caches() {
+        let temp = std::env::temp_dir().join(format!("fc-unpack-{}", rand::random::<u64>()));
+        fs::create_dir(&temp).unwrap();
+        let path = temp.join(DB);
+        let mut db = Connection::open(&path).unwrap();
+        migration::migrate(&mut db).unwrap();
+        db.execute_batch("INSERT INTO profiles(id,type,label,url,extend_type,auto_update_duration_millis,auto_update,selected_map,unfold_set)
+            VALUES (1,'file','local','','standard',0,0,'{}','[]'),(2,'url','remote','https://example.org','standard',0,0,'{}','[]');
+            INSERT INTO scripts(id,label,last_update_time) VALUES(3,'script',0);
+            INSERT INTO clash_providers(id,kind,label,url) VALUES(4,'rule','rules','')").unwrap();
+        drop(db);
+        let rule = format!("providers/rules/{}", funclash_profile::digest(b"4@"));
+        let files = ["profiles/1.yaml", "scripts/3.js", &rule];
+        for missing in 0..=files.len() {
+            let archive = temp.join(format!("{missing}.zip"));
+            let mut zip = ZipWriter::new(File::create_new(&archive).unwrap());
+            let options = SimpleFileOptions::default();
+            zip.start_file(CONFIG, options).unwrap();
+            zip.write_all(br#"{"version":1}"#).unwrap();
+            zip.start_file(DB, options).unwrap();
+            zip.write_all(&fs::read(&path).unwrap()).unwrap();
+            for (i, name) in files.iter().enumerate() {
+                if i != missing {
+                    zip.start_file(*name, options).unwrap();
+                    zip.write_all(b"data").unwrap();
+                }
+            }
+            zip.finish().unwrap();
+            let result = unpack(&json!({"staging":temp.join(missing.to_string()),"archive":archive,"current":1}));
+            assert_eq!(result.is_ok(), missing == files.len());
+        }
+        fs::remove_dir_all(temp).unwrap();
     }
 
     #[test]

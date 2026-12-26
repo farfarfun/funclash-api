@@ -1,4 +1,6 @@
 use crate::archive::{invalid, path};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use ring::digest::{Context, SHA256};
 use rusqlite::{Connection, Error, Result};
 use serde_json::{json, Value};
 use std::{
@@ -71,11 +73,12 @@ pub fn preview(db: &Connection, args: &Value) -> Result<Value> {
     Ok(json!({"added":added,"skipped":skipped,"conflicts":conflicts,"rows":profiles}))
 }
 
+type Replacement = (String, bool, Option<String>);
+
 #[derive(Default)]
 pub struct Replacements {
     dir: Option<PathBuf>,
-    files: Vec<(String, bool)>,
-    removals: HashSet<usize>,
+    files: Vec<Replacement>,
     installed: bool,
 }
 
@@ -83,6 +86,16 @@ fn journal(db: &Connection) -> Option<PathBuf> {
     let path = Path::new(db.path()?);
     let file = path.file_name()?.to_str()?;
     Some(path.parent()?.canonicalize().ok()?.join(format!(".{file}.recovery")))
+}
+
+fn private_dirs() -> fs::DirBuilder {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
 }
 
 fn sync_dir(path: &Path) -> io::Result<()> {
@@ -105,27 +118,70 @@ fn destination(home: &Path, name: &str) -> io::Result<PathBuf> {
     Ok(dest)
 }
 
-fn undo(dir: &Path, files: &[(String, bool)]) -> io::Result<()> {
-    let home = dir.parent().and_then(Path::parent).ok_or_else(invalid)?;
-    for (i, (name, previous)) in files.iter().enumerate().rev() {
-        if dir.join(format!("{i}.new")).try_exists()? {
+fn copy_digest(mut input: impl Read, mut output: impl Write) -> io::Result<String> {
+    let mut hash = Context::new(&SHA256);
+    let mut buffer = [0; 16384];
+    loop {
+        let count = input.read(&mut buffer)?;
+        if count == 0 {
+            return Ok(STANDARD.encode(hash.finish()));
+        }
+        hash.update(&buffer[..count]);
+        output.write_all(&buffer[..count])?;
+    }
+}
+
+fn undo(dir: &Path, files: &[Replacement]) -> io::Result<()> {
+    let root = dir.parent().ok_or_else(invalid)?;
+    let home = root.parent().ok_or_else(invalid)?;
+    let token = dir.file_name().and_then(|s| s.to_str()).ok_or_else(invalid)?;
+    for (i, (name, previous, expected)) in files.iter().enumerate().rev() {
+        let old = dir.join(format!("{i}.old"));
+        if dir.join(format!("{i}.new")).try_exists()? || (*previous && !old.try_exists()?) {
             continue;
         }
         let dest = destination(home, name)?;
-        let old = dir.join(format!("{i}.old"));
-        if *previous {
-            if old.try_exists()? {
-                if !old.symlink_metadata()?.is_file() {
-                    return Err(invalid());
+        if *previous && !old.symlink_metadata()?.is_file() {
+            return Err(invalid());
+        }
+        match dest.symlink_metadata() {
+            Ok(meta) if meta.is_file() => {
+                let digest = copy_digest(File::open(&dest)?, io::sink())?;
+                if expected.as_ref() != Some(&digest) {
+                    let conflicts = root.with_extension(format!("conflict-{token}"));
+                    let parent = conflicts.join(name);
+                    let parent = parent.parent().ok_or_else(invalid)?;
+                    private_dirs().recursive(true).create(parent)?;
+                    let conflict = destination(&conflicts, name)?;
+                    if conflict.try_exists()? {
+                        return Err(invalid());
+                    }
+                    fs::rename(&dest, conflict)?;
+                    sync_dir(parent)?;
+                    sync_dir(&conflicts)?;
+                    sync_dir(home)?;
+                } else if !previous {
+                    fs::remove_file(&dest)?;
                 }
-                fs::rename(old, &dest)?;
             }
-        } else if dest.try_exists()? {
-            fs::remove_file(&dest)?;
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            _ => return Err(invalid()),
+        }
+        if *previous {
+            fs::rename(old, &dest)?;
         }
         sync_dir(dest.parent().unwrap())?;
     }
     Ok(())
+}
+
+fn read_plan(path: &Path) -> io::Result<Vec<Replacement>> {
+    let data = fs::read(path)?;
+    if let Ok(files) = serde_json::from_slice(&data) {
+        return Ok(files);
+    }
+    let legacy: Vec<(String, bool)> = serde_json::from_slice(&data)?;
+    Ok(legacy.into_iter().map(|(name, old)| (name, old, None)).collect())
 }
 
 pub fn recover(db: &Connection) -> Result<()> {
@@ -147,8 +203,7 @@ pub fn recover(db: &Connection) -> Result<()> {
         }
         let plan = dir.join("plan");
         if committed.as_ref() != Some(&token) && plan.try_exists().map_err(invalid)? {
-            let files: Vec<(String, bool)> = serde_json::from_reader(File::open(&plan).map_err(invalid)?)
-                .map_err(|_| Error::InvalidQuery)?;
+            let files = read_plan(&plan).map_err(invalid)?;
             undo(&dir, &files).map_err(invalid)?;
             fs::remove_file(plan).map_err(invalid)?;
             sync_dir(&dir).map_err(invalid)?;
@@ -159,7 +214,7 @@ pub fn recover(db: &Connection) -> Result<()> {
 }
 
 impl Replacements {
-    pub fn apply(&mut self, request: &Value) -> io::Result<()> {
+    pub fn apply(&mut self, db: &Connection, request: &Value) -> io::Result<()> {
         if request["staging"].is_null() {
             return Ok(());
         }
@@ -171,6 +226,8 @@ impl Replacements {
         } else {
             &["profiles", "scripts", "clash_providers"]
         };
+        let mut owned = db.prepare("SELECT 1 FROM profiles WHERE id=? AND type!='custom'")
+            .map_err(|_| invalid())?;
         let mut names = HashSet::new();
         for &key in keys {
             for item in request[key].as_array().ok_or_else(invalid)? {
@@ -184,18 +241,23 @@ impl Replacements {
                     "clash_providers" => continue,
                     _ => format!("profiles/{id}.yaml"),
                 };
-                if names.insert(name.clone()) {
-                    if !importing && key == "profiles" && item["type"] == "url"
-                        && !staging.join(&name).try_exists()? && home.join(&name).try_exists()?
-                    {
-                        if !destination(&home, &name)?.symlink_metadata()?.is_file() {
-                            return Err(invalid());
+                if !names.insert(name.clone()) {
+                    continue;
+                }
+                let adding = importing || (key == "profiles" && !owned.exists([id]).map_err(|_| invalid())?);
+                if key == "profiles" && !staging.join(&name).try_exists()? {
+                    match item["type"].as_str() {
+                        Some("url") if home.join(&name).try_exists()? => {
+                            if adding || !destination(&home, &name)?.symlink_metadata()?.is_file() {
+                                return Err(invalid());
+                            }
+                            self.files.push((name, true, None));
                         }
-                        self.removals.insert(self.files.len());
-                        self.files.push((name, true));
-                    } else {
-                        self.copy(&staging, &home, &name, importing)?;
+                        Some("url" | "custom") => {}
+                        _ => return Err(invalid()),
                     }
+                } else {
+                    self.copy(&staging, &home, &name, adding)?;
                 }
             }
         }
@@ -204,9 +266,6 @@ impl Replacements {
 
     fn copy(&mut self, staging: &Path, home: &Path, name: &str, importing: bool) -> io::Result<()> {
         let source = staging.join(name);
-        if !importing && !source.try_exists()? {
-            return Ok(());
-        }
         if !fs::symlink_metadata(&source)?.is_file() || !source.canonicalize()?.starts_with(staging)
         {
             return Err(invalid());
@@ -242,18 +301,13 @@ impl Replacements {
         let token = rand::random::<u128>().to_string();
         db.execute("INSERT OR REPLACE INTO file_commit VALUES(1,?)", [&token])?;
         let dir = root.join(token);
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
+        let mut builder = private_dirs();
         builder.recursive(true).create(&root).and_then(|_| builder.recursive(false).create(&dir))
             .map_err(|_| Error::InvalidQuery)?;
-        Ok(Self { dir: Some(dir), files: Vec::new(), removals: HashSet::new(), installed: false })
+        Ok(Self { dir: Some(dir), files: Vec::new(), installed: false })
     }
 
-    fn stage(&mut self, home: &Path, name: &str, importing: bool, mut input: impl Read) -> io::Result<()> {
+    fn stage(&mut self, home: &Path, name: &str, importing: bool, input: impl Read) -> io::Result<()> {
         let dir = self.dir.as_ref().ok_or_else(invalid)?;
         let home = home.canonicalize()?;
         let home = home.as_path();
@@ -276,9 +330,9 @@ impl Replacements {
             _ => return Err(invalid()),
         };
         let mut output = File::create_new(dir.join(format!("{i}.new")))?;
-        io::copy(&mut input, &mut output)?;
+        let digest = copy_digest(input, &mut output)?;
         output.sync_all()?;
-        self.files.push((name.to_owned(), previous));
+        self.files.push((name.to_owned(), previous, Some(digest)));
         Ok(())
     }
 
@@ -295,13 +349,13 @@ impl Replacements {
         sync_dir(root)?;
         sync_dir(home)?;
         self.installed = true;
-        for (i, (name, previous)) in self.files.iter().enumerate() {
+        for (i, (name, previous, digest)) in self.files.iter().enumerate() {
             let dest = destination(home, name)?;
             let new = dir.join(format!("{i}.new"));
             if !*previous && dest.try_exists()? {
                 return Err(invalid());
             }
-            if self.removals.contains(&i) {
+            if digest.is_none() {
                 fs::rename(&dest, dir.join(format!("{i}.old")))?;
             } else {
                 fs::rename(new, &dest)?;
@@ -332,6 +386,56 @@ impl Drop for Replacements {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn seed(db: &mut Connection) {
+        crate::migration::migrate(db).unwrap();
+        db.execute_batch("INSERT INTO profiles(id,type,label,url,extend_type,auto_update_duration_millis,auto_update,selected_map,unfold_set)
+            SELECT value,'url','sub','https://example.org','standard',86400000,1,'{}','[]' FROM json_each('[1,2,3]')").unwrap();
+    }
+
+    #[test]
+    fn interrupted_restore_keeps_later_edits_outside_managed_files() {
+        let home = std::env::temp_dir().join(format!("fc-edits-{}", rand::random::<u64>()));
+        let path = home.join("database.sqlite");
+        let stage = home.join("staging");
+        fs::create_dir_all(stage.join("profiles")).unwrap();
+        fs::create_dir(home.join("profiles")).unwrap();
+        for id in [1, 2] {
+            fs::write(stage.join(format!("profiles/{id}.yaml")), "new").unwrap();
+        }
+        for id in [1, 3] {
+            fs::write(home.join(format!("profiles/{id}.yaml")), "old").unwrap();
+        }
+        let mut db = Connection::open(&path).unwrap();
+        seed(&mut db);
+        let tx = db.transaction().unwrap();
+        let mut files = Replacements::begin(&tx).unwrap();
+        files.apply(&tx, &json!({"op":"restore","home":home,"staging":stage,
+            "profiles":[{"id":1},{"id":2},{"id":3,"type":"url"}],"scripts":[],"clash_providers":[]})).unwrap();
+        files.publish().unwrap();
+        let dir = files.dir.as_ref().unwrap();
+        let token = dir.file_name().unwrap().to_str().unwrap();
+        let conflicts = home.join(format!(".database.sqlite.conflict-{token}"));
+        std::mem::forget(files);
+        tx.rollback().unwrap();
+        drop(db);
+        for id in 1..=3 {
+            fs::write(home.join("edit"), format!("edited {id}")).unwrap();
+            fs::rename(home.join("edit"), home.join(format!("profiles/{id}.yaml"))).unwrap();
+        }
+        drop(crate::Store::open(path.to_str().unwrap()).unwrap());
+        for id in 1..=3 {
+            let name = format!("profiles/{id}.yaml");
+            assert_eq!(fs::read_to_string(conflicts.join(&name)).unwrap(), format!("edited {id}"));
+            if id == 2 {
+                assert!(!home.join(name).exists());
+            } else {
+                assert_eq!(fs::read_to_string(home.join(name)).unwrap(), "old");
+            }
+        }
+        fs::remove_dir_all(home).unwrap();
+    }
+
     #[test]
     fn undo_only_published_files_and_remove_missing_url_payloads() {
         let home = std::env::temp_dir().join(format!("fc-plan-{}", rand::random::<u64>()));
@@ -342,7 +446,7 @@ mod tests {
         let second = home.join("profiles/2.yaml");
         let path = home.join("database.sqlite");
         let mut db = Connection::open(&path).unwrap();
-        crate::migration::migrate(&mut db).unwrap();
+        seed(&mut db);
         let mut req = json!({"op":"restore","home":home,"staging":stage,
             "profiles":[{"id":1},{"id":2,"type":"url"}],"scripts":[],"clash_providers":[]});
         for id in [1, 2] {
@@ -352,7 +456,7 @@ mod tests {
             fs::write(&second, "old").unwrap();
             let tx = db.transaction().unwrap();
             let mut files = Replacements::begin(&tx).unwrap();
-            files.apply(&req).unwrap();
+            files.apply(&tx, &req).unwrap();
             fs::write(&first, "conflict").unwrap();
             fs::write(home.join("edit"), "external").unwrap();
             fs::rename(home.join("edit"), &second).unwrap();
@@ -368,7 +472,7 @@ mod tests {
         for commit in [false, true] {
             let tx = db.transaction().unwrap();
             let mut files = Replacements::begin(&tx).unwrap();
-            files.apply(&req).unwrap();
+            files.apply(&tx, &req).unwrap();
             files.publish().unwrap();
             assert!(!second.exists());
             std::mem::forget(files);
@@ -394,9 +498,9 @@ mod tests {
         }
         let req = json!({"op":"restore","home":home,"staging":stage,"profiles":[{"id":1},{"id":2},{"id":3}],"scripts":[],"clash_providers":[]});
         let mut db = Connection::open(home.join("database.sqlite")).unwrap();
-        crate::migration::migrate(&mut db).unwrap();
+        seed(&mut db);
         let tx = db.transaction().unwrap();
-        assert!(Replacements::begin(&tx).unwrap().apply(&req).is_err());
+        assert!(Replacements::begin(&tx).unwrap().apply(&tx, &req).is_err());
         tx.rollback().unwrap();
         assert_eq!(
             fs::read_to_string(home.join("profiles/1.yaml")).unwrap(),
@@ -407,7 +511,7 @@ mod tests {
         for committed in [false, true] {
             let tx = db.transaction().unwrap();
             let mut files = Replacements::begin(&tx).unwrap();
-            files.apply(&req).unwrap();
+            files.apply(&tx, &req).unwrap();
             files.publish().unwrap();
             std::mem::forget(files);
             if committed { tx.commit().unwrap(); } else { tx.rollback().unwrap(); }
