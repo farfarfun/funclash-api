@@ -123,7 +123,7 @@ impl Profile {
             funclash_profile::updates::observe_quota(
                 quota,
                 previous.quota.as_ref().unwrap_or(&Value::Null),
-                previous.updated / 1000,
+                0,
                 self.updated / 1000,
             );
         }
@@ -173,9 +173,6 @@ impl Profile {
             let (response, truncated, _) = client.request_with("DIRECT", request, 8 << 20).await?;
             if response.status() == http::StatusCode::NOT_MODIFIED {
                 let mut unchanged = cached.context("missing subscription cache")?.clone();
-                if let Some(quota) = &mut unchanged.quota && quota["sample"].is_null() {
-                    funclash_profile::updates::observe_quota(quota, &Value::Null, 0, unchanged.updated / 1000);
-                }
                 unchanged.updated = now();
                 if let Some(header) = response
                     .headers()

@@ -605,6 +605,13 @@ async fn conditional_refresh_reuses_cached_payload_without_reloading_or_leaking_
     let mut next = Profile::fetch(&client, &url, "test", Some(&old)).await?;
     assert_eq!(old.summary()["quota"]["sample"]["at"], old.updated / 1000);
     assert_eq!(next.quota, old.quota);
+    let mut legacy = old.clone();
+    legacy.quota.as_mut().unwrap().as_object_mut().unwrap().remove("sample");
+    legacy.updated = next.updated.saturating_sub(3_600_000);
+    let mut fresh = next.clone();
+    fresh.quota.as_mut().unwrap()["download"] = json!(30);
+    fresh.observe_quota(&legacy);
+    assert_eq!(fresh.summary()["quota"]["sample"]["baseAt"], fresh.updated / 1000);
     assert!(old.same_config(&next));
     let args = next.providers()[0].clone();
     next.refresh_provider(&args).await?;

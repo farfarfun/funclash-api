@@ -310,6 +310,29 @@ impl Ledger {
         self.dirty.insert(slot / DAY);
     }
 
+    fn forget_names(&mut self) -> Result<()> {
+        self.flush();
+        ensure!(self.dirty.is_empty(), "traffic storage unavailable");
+        self.remove_damaged_before(u64::MAX)?;
+        for entry in fs::read_dir(&self.path)? {
+            let path = entry?.path();
+            let Some((day, false)) = Self::history_file(&path) else { continue };
+            let mut data = read(&path)?;
+            let rows = data.as_array_mut().context("invalid usage file")?;
+            let mut changed = false;
+            for row in rows {
+                changed |= row.as_object_mut().context("invalid usage file")?.remove("rank").is_some();
+            }
+            if changed {
+                write(&self.path, &format!("{day}.json"), &data)?;
+            }
+        }
+        for row in self.buckets.values_mut() {
+            row.as_object_mut().unwrap().remove("rank");
+        }
+        Ok(())
+    }
+
     pub fn configure(&mut self, now: u64, args: &Value) -> Result<Value> {
         ensure!(
             !self.path.as_os_str().is_empty(),
@@ -321,12 +344,14 @@ impl Ledger {
             .context("invalid_arguments")?;
         let details = args["details"].as_bool().context("invalid_arguments")?;
         let clear = args["clear"] == true;
+        if !clear && self.details && !details {
+            self.forget_names()?;
+        }
         write(
             &self.path,
             "settings",
             &json!({"days":days,"details":details}),
         )?;
-        let disabling = self.details && !details;
         self.days = days;
         self.details = details;
         self.prune(now)?;
@@ -342,17 +367,6 @@ impl Ledger {
                         fs::remove_file(file)?;
                     }
                 }
-            } else {
-                if disabling {
-                    self.remove_damaged_before(u64::MAX)?;
-                }
-                for (&slot, row) in &mut self.buckets {
-                    if row.as_object_mut().unwrap().remove("rank").is_some() {
-                        self.dirty.insert(slot / DAY);
-                    }
-                }
-                self.flush();
-                ensure!(self.dirty.is_empty(), "traffic storage unavailable");
             }
         }
         self.storage_error = false;
@@ -478,6 +492,15 @@ mod tests {
         drop(ledger);
         let check = Ledger::open(&root, later);
         assert_eq!(check.report(&query)?["up"], 140);
+        drop(check);
+        let mut ledger = Ledger::open(&root, earlier);
+        ledger.configure(earlier, &json!({"days":7,"details":false}))?;
+        ledger.configure(earlier, &json!({"days":7,"details":true}))?;
+        drop(ledger);
+        let mut check = Ledger::open(&root, later);
+        assert_eq!(check.report(&query)?["up"], 140);
+        assert_eq!(check.report(&query)?["leaders"], json!([]));
+        check.attribute(later, &json!({"metadata":{"host":"example.org"}}), 40);
         drop(check);
         let mut ledger = Ledger::open(&root, earlier);
         let extra = ledger.path.join("other.json");
